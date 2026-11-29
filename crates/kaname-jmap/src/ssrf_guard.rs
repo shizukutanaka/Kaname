@@ -45,7 +45,7 @@ pub enum SsrfError {
 /// 2. ホスト名を DNS 解決 (複数 IP がある場合は全て検査)
 /// 3. ループバック (`127.x.x.x`, `::1`) を拒否
 /// 4. リンクローカル (`169.254.x.x`, `fe80::`) を拒否
-/// 5. プライベートアドレス (`10.x`, `172.16-31.x`, `192.168.x`) を拒否
+/// 5. プライベートアドレス (`10.x`, `172.16-31.x`, `192.168.x`) と共有アドレス空間 (`100.64-127.x`) を拒否
 /// 6. IPv6 ユニークローカル (`fc00::/7`) を拒否
 ///
 /// # 注意
@@ -123,6 +123,10 @@ fn is_private_ip(ip: &IpAddr) -> bool {
             }
             // プライベート: 10.0.0.0/8
             if octets[0] == 10 {
+                return true;
+            }
+            // 共有アドレス空間: 100.64.0.0/10 (RFC 6598、通信事業者の CGNAT)
+            if octets[0] == 100 && (64..=127).contains(&octets[1]) {
                 return true;
             }
             // プライベート: 172.16.0.0/12
@@ -364,6 +368,34 @@ mod tests {
     }
 
     #[test]
+    fn shared_100_64_blocked() {
+        // 100.64.0.0/10 (RFC 6598) の下端
+        let ip = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1));
+        assert!(is_private_ip(&ip));
+    }
+
+    #[test]
+    fn shared_100_127_blocked() {
+        // 100.64.0.0/10 の上端
+        let ip = IpAddr::V4(Ipv4Addr::new(100, 127, 255, 254));
+        assert!(is_private_ip(&ip));
+    }
+
+    #[test]
+    fn shared_100_63_is_public() {
+        // 100.63.x.x は /10 範囲外なので公開アドレス
+        let ip = IpAddr::V4(Ipv4Addr::new(100, 63, 255, 255));
+        assert!(!is_private_ip(&ip));
+    }
+
+    #[test]
+    fn shared_100_128_is_public() {
+        // 100.128.x.x は /10 範囲外なので公開アドレス
+        let ip = IpAddr::V4(Ipv4Addr::new(100, 128, 0, 1));
+        assert!(!is_private_ip(&ip));
+    }
+
+    #[test]
     fn private_172_16_blocked() {
         let ip = IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1));
         assert!(is_private_ip(&ip));
@@ -431,6 +463,13 @@ mod tests {
         );
         assert_eq!(extract_host("https://example.com"), Some("example.com"));
         assert_eq!(extract_host("http://example.com"), None);
+    }
+
+    #[test]
+    fn ipv6_mapped_v4_shared_blocked() {
+        // ::ffff:100.64.0.1 は IPv4-mapped で 100.64.x.x → ブロック
+        let ip = IpAddr::V6("::ffff:100.64.0.1".parse().unwrap());
+        assert!(is_private_ip(&ip));
     }
 
     #[test]
