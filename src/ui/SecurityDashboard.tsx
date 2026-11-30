@@ -86,7 +86,7 @@ const AiAccessLog = (props: { entries: AiAccessEntry[] }) => {
           padding: "1px 6px", background: "#1A2129",
           "border-radius": "3px",
         }}>
-          Microsoft Copilot CW1226324 対策
+          取得コマンドは未実装
         </span>
       </div>
 
@@ -94,7 +94,7 @@ const AiAccessLog = (props: { entries: AiAccessEntry[] }) => {
         when={props.entries.length > 0}
         fallback={
           <div style={{ padding: "16px", "text-align": "center", color: "#8B96A5", "font-size": "12px" }}>
-            AI アクセスの記録なし
+            AI アクセス単位の監査は製品経路に接続されておらず、取得コマンドも未実装です
           </div>
         }
       >
@@ -147,9 +147,8 @@ const AiAccessLog = (props: { entries: AiAccessEntry[] }) => {
         display: "flex",
         gap: "16px",
       }}>
-        <span style={{ color: "#00B368" }}>● AI がアクセスしたのは各メール1通のみ</span>
-        <span style={{ color: "#00B368" }}>● 受信箱全体へのアクセスなし</span>
-        <span style={{ color: "#00B368" }}>● 全アクセスをハッシュチェーンで証明</span>
+        <span style={{ color: "#F5A623" }}>● AI アクセス単位の監査は製品経路に未接続です</span>
+        <span style={{ color: "#8B96A5" }}>● アプリ操作の監査は下の「監査証跡」を参照してください</span>
       </div>
     </div>
   );
@@ -462,6 +461,7 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
   const [aiModel, setAiModel] = createSignal<AiModelStatus | null>(null);
   const [aiBusy, setAiBusy] = createSignal(false);
   const [aiHash, setAiHash] = createSignal("");
+  const [aiMsg, setAiMsg] = createSignal<{ ok: boolean; text: string } | null>(null);
   const refreshAiModel = async () => {
     try {
       setAiModel(await invoke<AiModelStatus>("ai_model_status"));
@@ -507,8 +507,8 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
   // 連絡先・アクションアイテムを毎回セットしていた (コメント上は
   // 「モックデータ (テスト用)」だったが、出荷 UI の「セキュリティ」
   // タブは到達可能でありユーザーが実際に目にする画面だった)。
-  // これらを表示する実データの取得元 (監査ログ取得コマンド・連絡先
-  // 抽出・アクションアイテム抽出) はまだ実装されていないため、
+  // これらを表示する実データの取得元 (製品経路に接続された AI アクセス単位の
+  // 監査取得コマンド、連絡先抽出、アクションアイテム抽出) はまだ実装されていないため、
   // 偽のデータを見せるより空の状態を見せる方が正しい。
   // 各コンポーネント (AiAccessLog/ActionItemsList/ContactCard の親) は
   // 空配列を渡された場合を正しく処理する (docs/gap-analysis.md D41)。
@@ -599,10 +599,14 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
                     disabled={aiBusy() || aiHash().trim().length !== 64}
                     onClick={async () => {
                       setAiBusy(true);
+                      setAiMsg(null);
                       try {
                         await invoke("ai_model_download", { expectedSha256: aiHash().trim() });
                         await invoke("ai_llm_start");
-                      } catch { /* 失敗は状態表示に反映される */ }
+                        setAiMsg({ ok: true, text: "モデルをダウンロードしてロードしました" });
+                      } catch (e) {
+                        setAiMsg({ ok: false, text: String(e) });
+                      }
                       await refreshAiModel();
                       setAiBusy(false);
                     }}
@@ -621,7 +625,13 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
                     disabled={aiBusy()}
                     onClick={async () => {
                       setAiBusy(true);
-                      try { await invoke("ai_llm_start"); } catch { /* 同上 */ }
+                      setAiMsg(null);
+                      try {
+                        await invoke("ai_llm_start");
+                        setAiMsg({ ok: true, text: "モデルをロードしました" });
+                      } catch (e) {
+                        setAiMsg({ ok: false, text: String(e) });
+                      }
                       await refreshAiModel();
                       setAiBusy(false);
                     }}
@@ -637,6 +647,14 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
               </div>
             </div>
           )}
+        </Show>
+        <Show when={aiMsg()}>
+          <div style={{
+            "font-size": "10px", "margin-top": "6px",
+            color: aiMsg()!.ok ? "#34D399" : "#FF6B70",
+          }}>
+            {aiMsg()!.text}
+          </div>
         </Show>
       </div>
 
@@ -679,9 +697,13 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
                     disabled={mlsBusy() || !mlsEmail().includes("@")}
                     onClick={async () => {
                       setMlsBusy(true);
+                      setMlsMsg(null);
                       try {
                         setMls(await invoke<MlsStatus>("mls_init", { email: mlsEmail().trim() }));
-                      } catch { /* 失敗は状態表示に反映される */ }
+                        setMlsMsg({ ok: true, text: "MLS を初期化しました" });
+                      } catch (e) {
+                        setMlsMsg({ ok: false, text: String(e) });
+                      }
                       await refreshMls();
                       setMlsBusy(false);
                     }}
@@ -701,10 +723,15 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
                   <button
                     disabled={mlsBusy()}
                     onClick={async () => {
+                      setMlsBusy(true);
+                      setMlsMsg(null);
                       try {
                         setMlsKp(await invoke<string>("mls_key_package"));
-                      } catch {
+                      } catch (e) {
                         setMlsKp("");
+                        setMlsMsg({ ok: false, text: String(e) });
+                      } finally {
+                        setMlsBusy(false);
                       }
                     }}
                     style={{
@@ -803,14 +830,6 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
                       受信した KP で会話を開始
                     </button>
                   </div>
-                  <Show when={mlsMsg()}>
-                    <div style={{
-                      "font-size": "10px", "margin-top": "6px",
-                      color: mlsMsg()!.ok ? "#34D399" : "#FF6B70",
-                    }}>
-                      {mlsMsg()!.text}
-                    </div>
-                  </Show>
                   {/* 成立済み会話: 安全番号の照合は別経路 (電話等) で実施 */}
                   <Show when={mlsPeers().length > 0}>
                     <div style={{ "margin-top": "8px" }}>
@@ -898,6 +917,14 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
               </Show>
             </div>
           )}
+        </Show>
+        <Show when={mlsMsg()}>
+          <div style={{
+            "font-size": "10px", "margin-top": "6px",
+            color: mlsMsg()!.ok ? "#34D399" : "#FF6B70",
+          }}>
+            {mlsMsg()!.text}
+          </div>
         </Show>
       </div>
 

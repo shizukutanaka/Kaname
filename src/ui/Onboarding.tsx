@@ -35,6 +35,26 @@ export const Onboarding: Component<{ onComplete: () => void }> = (props) => {
   const next = (step: Step) =>
     setState(s => ({ ...s, step }));
 
+  const [skipSaving, setSkipSaving] = createSignal(false);
+  const [skipError, setSkipError] = createSignal<string | null>(null);
+
+  // 「後で設定する」も完了と同じ設定保存経路に載せる。
+  // 保存できなかった場合は完了したふりをせず、次回もオンボーディングを出す。
+  const completeSkipped = async () => {
+    if (skipSaving()) return;
+    setSkipSaving(true);
+    setSkipError(null);
+    try {
+      await invoke("settings_save_onboarding");
+      props.onComplete();
+    } catch (e) {
+      console.warn("[Onboarding] settings_save_onboarding failed");
+      setSkipError(`「後で設定する」の選択を保存できませんでした: ${String(e)}`);
+    } finally {
+      setSkipSaving(false);
+    }
+  };
+
   // ── Step 1: WELCOME ─────────────────────────────────────────────
   // 60 秒の北極星伝達
 
@@ -63,10 +83,14 @@ export const Onboarding: Component<{ onComplete: () => void }> = (props) => {
 
       <button
         class="k-btn-text"
-        onClick={() => props.onComplete()}
+        disabled={skipSaving()}
+        onClick={() => void completeSkipped()}
       >
-        後で設定する
+        {skipSaving() ? "保存中…" : "後で設定する"}
       </button>
+      <Show when={skipError()}>
+        <p class="k-skip-error" role="alert">{skipError()}</p>
+      </Show>
     </div>
   );
 
@@ -389,6 +413,11 @@ export const Onboarding: Component<{ onComplete: () => void }> = (props) => {
           font-size: 13px; cursor: pointer; padding: 10px 12px;
         }
         .k-btn-text:hover { color: #F5F7FA; }
+        .k-btn-text:disabled { opacity: .5; cursor: wait; }
+        .k-skip-error {
+          font-size: 12px; color: #FF6B70; line-height: 1.5;
+          max-width: 420px; margin-top: 10px;
+        }
       `}</style>
       <div class="k-onboarding-progress">
         <ProgressDot active={state().step === "welcome"} />

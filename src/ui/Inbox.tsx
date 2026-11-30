@@ -346,7 +346,7 @@ const EmailItem = (props: {
 // メール詳細パネル
 // ============================================================================
 
-const EmailDetailPanel = (props: {
+export const EmailDetailPanel = (props: {
   emailId: string | null;
   onClose: () => void;
   onTrashed: () => void;
@@ -356,6 +356,7 @@ const EmailDetailPanel = (props: {
   const [openError, setOpenError] = createSignal<string | null>(null);
   const [loading, setLoading] = createSignal(false);
   const [trashing, setTrashing] = createSignal(false);
+  const [trashError, setTrashError] = createSignal<string | null>(null);
   // key は `${filename}::${declared_mime}::${size_bytes}` (同名添付の区別)
   const [attachmentBlobs, setAttachmentBlobs] = createSignal<Record<string, { blobId: string; mime: string }>>({});
   const [downloading, setDownloading] = createSignal<string | null>(null);
@@ -373,6 +374,7 @@ const EmailDetailPanel = (props: {
     if (!props.emailId) return;
     setLoading(true);
     setOpenError(null);
+    setTrashError(null);
     try {
       const data = await invoke<OpenedEmail>("mail_open", { emailId: props.emailId });
       setOpened(data);
@@ -405,12 +407,13 @@ const EmailDetailPanel = (props: {
     if (!props.emailId || trashing()) return;
     if (!confirm("このメールをゴミ箱に移動しますか?")) return;
     setTrashing(true);
+    setTrashError(null);
     try {
       await invoke("mail_trash", { emailId: props.emailId });
       props.onTrashed();
       props.onClose();
     } catch (e) {
-      setOpenError(String(e));
+      setTrashError(String(e));
     } finally {
       setTrashing(false);
     }
@@ -487,6 +490,18 @@ const EmailDetailPanel = (props: {
           ✕ 閉じる
         </button>
       </div>
+
+      <Show when={trashError()}>
+        <div style={{
+          padding: "6px 20px",
+          "font-size": "11px",
+          color: "#FF6B70",
+          background: "#FF6B7012",
+          "border-bottom": "0.5px solid #FF6B7040",
+        }}>
+          ゴミ箱への移動に失敗しました: {trashError()}
+        </div>
+      </Show>
 
       {/* BEC 警告バナー */}
       <Show when={bec() && bec()!.bec_verdict !== "SAFE"}>
