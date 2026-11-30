@@ -474,6 +474,16 @@ fn open_db(path: Option<&Path>, key_hex: Option<&str>) -> Result<Connection, Mls
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")
             .map_err(|e| MlsMailError::Storage(format!("MLS DB pragma 失敗: {e}")))?;
     }
+    // history.db (kaname-store) と同水準の起動時確認。誤った鍵や
+    // 破損ページを後続の読み書きまで持ち込まない。
+    let integrity: String = conn
+        .query_row("PRAGMA integrity_check;", [], |row| row.get(0))
+        .map_err(|e| MlsMailError::Storage(format!("MLS DB 整合性確認失敗: {e}")))?;
+    if integrity != "ok" {
+        return Err(MlsMailError::Storage(format!(
+            "MLS DB 整合性チェック失敗: {integrity}"
+        )));
+    }
     Ok(conn)
 }
 
@@ -581,18 +591,30 @@ impl MlsMailClient {
         // 署名鍵: 永続化モードでは公開鍵をメタに保存しておき、再起動時に
         // openmls storage から秘密鍵ごと復元する (鍵の再生成で過去の
         // KeyPackage/グループ署名が全部無効になるのを防ぐ)。
-        let stored_pk: Option<Vec<u8>> = meta
-            .query_row(
-                "SELECT value FROM kaname_mls_meta WHERE key = 'signer_pk'",
-                [],
-                |r| r.get(0),
-            )
-            .ok();
-        let signer = match stored_pk
-            .as_deref()
-            .and_then(|pk| SignatureKeyPair::read(provider.storage(), pk, scheme))
-        {
-            Some(s) => s,
+        let stored_pk: Option<Vec<u8>> = match meta.query_row(
+            "SELECT value FROM kaname_mls_meta WHERE key = 'signer_pk'",
+            [],
+            |r| r.get(0),
+        ) {
+            Ok(pk) => Some(pk),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => {
+                return Err(MlsMailError::Storage(format!(
+                    "署名鍵メタ読み出し失敗: {e}"
+                )));
+            }
+        };
+        let signer = match stored_pk {
+            Some(pk) => SignatureKeyPair::read(provider.storage(), pk.as_slice(), scheme)
+                .ok_or_else(|| {
+                    MlsMailError::Storage(
+                        concat!(
+                            "保存済み署名鍵を復元できません (signer_pk 行または秘密鍵が破損)。",
+                            "身元の無言の入れ替わりを防ぐため新規鍵で上書きしません"
+                        )
+                        .to_string(),
+                    )
+                })?,
             None => {
                 let s = SignatureKeyPair::new(scheme)
                     .map_err(|e| MlsMailError::Mls(format!("署名鍵生成失敗: {e:?}")))?;
@@ -647,6 +669,7 @@ impl MlsMailClient {
             .map_err(|e| MlsMailError::Storage(format!("会話メタ読み出し失敗: {e}")))?;
         for (conv_bytes, epoch) in conv_rows {
             let Ok(conv_arr) = <[u8; 32]>::try_from(conv_bytes.as_slice()) else {
+                tracing::warn!(len = conv_bytes.len(), "長さ不正の会話 ID 行をスキップ");
                 continue;
             };
             let conv_id = ConversationId(conv_arr);
@@ -686,6 +709,11 @@ impl MlsMailClient {
             if let Ok(arr) = <[u8; 32]>::try_from(conv_bytes.as_slice()) {
                 self.seen_welcomes
                     .insert((ConversationId(arr), epoch as u64));
+            } else {
+                tracing::warn!(
+                    len = conv_bytes.len(),
+                    "長さ不正の Welcome 帳簿行をスキップ"
+                );
             }
         }
         Ok(())
@@ -2191,5 +2219,61 @@ mod tests {
         );
         cleanup_db(&a_path);
         cleanup_db(&b_path);
+    }
+
+    #[test]
+    fn 永続化_壊れた署名鍵メタでは再生成せずエラーになる() {
+        let path = temp_db("corrupt-signer");
+        let key = "a".repeat(64);
+        {
+            let _client = persistent_client("corrupt@kaname.app", &path);
+        }
+
+        // signer_pk メタ行だけを壊す。公開鍵の読み取り不能と
+        // 「初回で行が無い」状態を区別できることが前提。
+        let corrupted = vec![0xde, 0xad];
+        {
+            let conn = open_db(Some(&path), Some(&key)).unwrap();
+            conn.execute(
+                "UPDATE kaname_mls_meta SET value = ?1 WHERE key = 'signer_pk'",
+                rusqlite::params![corrupted],
+            )
+            .unwrap();
+        }
+
+        let result = MlsMailClient::try_new_persistent(
+            Identity {
+                email: EmailAddress::parse("corrupt@kaname.app").unwrap(),
+                display_name: Some("テスト".into()),
+                default_ciphersuite: Ciphersuite::MlsX25519Aes128GcmSha256Ed25519,
+            },
+            &path,
+            &key,
+        );
+        let err = match result {
+            Ok(_) => panic!("壊れた署名鍵メタで初期化が成功してはいけない"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, MlsMailError::Storage(_)),
+            "破損は Storage エラーとして利用者へ返るべき: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("署名鍵"),
+            "利用者が理由を調べられるエラーメッセージであるべき: {err}"
+        );
+
+        // 壊れた行が新規公開鍵で上書きされていないことを固定する。
+        let conn = open_db(Some(&path), Some(&key)).unwrap();
+        let stored: Vec<u8> = conn
+            .query_row(
+                "SELECT value FROM kaname_mls_meta WHERE key = 'signer_pk'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, corrupted, "signer_pk 行を上書きしてはいけない");
+        drop(conn);
+        cleanup_db(&path);
     }
 }
