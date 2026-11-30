@@ -32,6 +32,11 @@ pub struct EmailRow {
     pub is_starred: bool,
     pub bec_verdict: String,
     pub is_mls: bool,
+    /// このメールの履歴記録または本文保存が失敗したか。
+    ///
+    /// `mail_fetch` の IPC 形状は既存呼び出し側との互換性のため配列のまま
+    /// なので、保存失敗件数は各行のこのフラグから正確に集計できる。
+    pub save_failed: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -12971,6 +12976,37 @@ mod tests {
     }
 
     #[test]
+    fn audit_chain_verified_はerrも破損として扱う() {
+        assert!(audit_chain_verified(Ok(true)));
+        assert!(!audit_chain_verified(Ok(false)));
+        assert!(!audit_chain_verified(Err(
+            kaname_store::StoreError::AuditChainBroken(1)
+        )));
+    }
+
+    #[test]
+    fn email_rowは保存失敗フラグをipc応答に含める() {
+        let row = EmailRow {
+            id: "m1".to_string(),
+            from_name: None,
+            from_addr: "sender@example.com".to_string(),
+            subject: None,
+            preview: None,
+            received_at: None,
+            is_read: false,
+            is_starred: false,
+            bec_verdict: "SAFE".to_string(),
+            is_mls: false,
+            save_failed: true,
+        };
+        let json = match serde_json::to_value(&row) {
+            Ok(json) => json,
+            Err(e) => panic!("EmailRow は JSON 化できるべき: {e}"),
+        };
+        assert_eq!(json["save_failed"], serde_json::json!(true));
+    }
+
+    #[test]
     fn redact_path_はフルパスを葉名に落とす() {
         // D96/I5: `/Users/<name>` のような OS ユーザー名を含む親パスが
         // ログに出ないことを固定する。
@@ -15228,6 +15264,7 @@ pub async fn mail_fetch(
         // 受信を履歴に記録し、メール本体も保存する。
         // Store 未接続なら何もしない。失敗しても解析結果は返す
         // (保存できないことは表示できない理由にならない)。
+        let mut save_failed = false;
         if let Some(store) = store_slot().lock().await.clone() {
             // D111: `topic_summary` に当該メールの件名を渡すと
             // 「いつもの話題」が直前1通の件名に退化し、
@@ -15239,6 +15276,7 @@ pub async fn mail_fetch(
                 .record_received(&account_id, &from_addr, from_name.as_deref(), None)
                 .await
             {
+                save_failed = true;
                 tracing::warn!(error=%e, "送信者履歴の記録に失敗");
             }
 
@@ -15262,6 +15300,7 @@ pub async fn mail_fetch(
                 bec_verdict: Some(verdict.clone()),
             };
             if let Err(e) = store.save_message(&account_id, &mailbox_id, &new_msg).await {
+                save_failed = true;
                 tracing::warn!(error=%e, "メールの保存に失敗");
             }
         }
@@ -15276,6 +15315,7 @@ pub async fn mail_fetch(
             is_read: it.is_read(),
             is_starred: it.is_starred(),
             bec_verdict: verdict,
+            save_failed,
             // EmailListItem は一覧用途のため body_structure を持たず、
             // MLS かどうかはここでは判別できない (is_mls_envelope は BodyPart
             // のメソッド)。判別不能を真と偽らず false にする。
@@ -16312,6 +16352,14 @@ pub async fn ai_model_download(expected_sha256: String) -> Result<&'static str, 
     Ok("downloaded")
 }
 
+/// 監査チェーン検証結果が「完全に検証済み」かどうか。
+///
+/// 破損 (`Ok(false)`) と検証失敗 (`Err` — ハッシュ不整合を含む) を
+/// 区別せず、どちらも起動時警告の対象にするための判定ヘルパー。
+fn audit_chain_verified(result: Result<bool, kaname_store::StoreError>) -> bool {
+    matches!(result, Ok(true))
+}
+
 /// 送信者履歴データベースを開く。
 ///
 /// `key_hex` は SQLCipher の 64 桁 16 進鍵。**鍵は呼び出し側が管理する**
@@ -16329,7 +16377,9 @@ async fn history_open(path: String, key_hex: String) -> Result<(), String> {
         .await
         .map_err(|e| format!("スキーマ移行に失敗しました: {e}"))?;
     // 監査ログの改ざん検知: チェーン破損は致命的ではないため警告のみ。
-    if let Ok(false) = store.verify_audit_chain().await {
+    // `Ok(false)` (prev_hash 不整合) だけでなく `Err` (ハッシュ不整合を含む)
+    // も「検証を信頼できない」状態として同じ警告を出す。
+    if !audit_chain_verified(store.verify_audit_chain().await) {
         warn!("監査ログのハッシュチェーンが破損 — 改ざんの可能性があります");
     }
     if let Err(e) = store
@@ -16810,7 +16860,15 @@ async fn evaluate_sender_style(
                 .await
                 .ok()
                 .flatten()
-                .and_then(|json| serde_json::from_str::<kaname_ssa::SenderStyleProfile>(&json).ok())
+                .and_then(|json| {
+                    match serde_json::from_str::<kaname_ssa::SenderStyleProfile>(&json) {
+                        Ok(profile) => Some(profile),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "文体プロファイルの保存値をパースできず再学習");
+                            None
+                        }
+                    }
+                })
                 .filter(|p| p.sender == sender),
             None => None,
         };

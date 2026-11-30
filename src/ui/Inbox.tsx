@@ -39,6 +39,8 @@ interface EmailListItem {
   is_starred: boolean;
   bec_verdict: string | null;
   is_mls: boolean;
+  /** サーバ取得時にローカル履歴への保存が失敗したか (保存済み行では未定義)。 */
+  save_failed?: boolean;
 }
 
 interface BodyDto {
@@ -737,6 +739,8 @@ export const Inbox = (props: { becAlerts?: number }) => {
   const PAGE = 50;
   const [hasMore, setHasMore]           = createSignal(false);
   const [loadingMore, setLoadingMore]   = createSignal(false);
+  /** 現在の取得範囲でローカル履歴へ保存できなかったメール数。 */
+  const [saveFailureCount, setSaveFailureCount] = createSignal(0);
 
   /** ページネーション用: 新着ページを既存一覧に重複なく連結する。 */
   const appendEmails = (next: EmailListItem[]) => {
@@ -751,6 +755,7 @@ export const Inbox = (props: { becAlerts?: number }) => {
     if (!mbxId) return;
     setLoading(true);
     setError(null);
+    setSaveFailureCount(0);
     try {
       // 未配線の mail_query_emails ではなく、実装済みの mail_fetch を使う。
       // mail_fetch は取得と同時に BEC 判定を行い、保存も行う。
@@ -760,6 +765,7 @@ export const Inbox = (props: { becAlerts?: number }) => {
         offset:    0,
       });
       setEmails(items);
+      setSaveFailureCount(items.filter(item => item.save_failed === true).length);
       setHasMore(items.length === PAGE);
       setOffline(false);
     } catch (e) {
@@ -814,6 +820,8 @@ export const Inbox = (props: { becAlerts?: number }) => {
           offset:    emails().length,
         });
         appendEmails(items);
+        const failed = items.filter(item => item.save_failed === true).length;
+        if (failed > 0) setSaveFailureCount(count => count + failed);
         setHasMore(items.length === PAGE);
       }
     } catch (e) {
@@ -1041,6 +1049,16 @@ export const Inbox = (props: { becAlerts?: number }) => {
             background: "#F5A62312", "border-bottom": "0.5px solid #F5A62340",
           }}>
             サーバに接続できないため、保存済みのメールを表示しています
+          </div>
+        </Show>
+
+        {/* 保存失敗の通知: 取得はできても履歴・オフライン検索へ残らないことを隠さない */}
+        <Show when={saveFailureCount() > 0}>
+          <div style={{
+            padding: "6px 16px", "font-size": "11px", color: "#F5A623",
+            background: "#F5A62312", "border-bottom": "0.5px solid #F5A62340",
+          }}>
+            ローカル履歴に保存できなかったメールが {saveFailureCount()} 件あります。オフライン表示・検索・送信者判定に反映されない場合があります
           </div>
         </Show>
 
