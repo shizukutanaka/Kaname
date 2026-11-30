@@ -295,7 +295,7 @@ fn is_self_claim_warning(risk: &str) -> bool {
 /// デモ用バイト列 (`mail_analyze_bytes`) の**唯一の解析経路**。
 /// 入口が複数あっても検出器は一つに集約する。
 pub async fn analyze_raw_email(bytes: &[u8]) -> Result<ImportedEmail, String> {
-    let env = kaname_render::parse(bytes).map_err(|e| format!("メールの解析に失敗: {e}"))?;
+    let mut env = kaname_render::parse(bytes).map_err(|e| format!("メールの解析に失敗: {e}"))?;
 
     // 差出人ヘッダを復元する。
     let from = env
@@ -359,7 +359,17 @@ pub async fn analyze_raw_email(bytes: &[u8]) -> Result<ImportedEmail, String> {
         &decrypted_body
     };
 
-    // **実際の Authentication-Results をそのまま使う**。
+    // 自組織ドメイン (D44): 設定 `org_domain` → 接続中アカウントから導出。
+    // 未設定・未接続なら空文字で、自己ドメインを前提とする検出は安全にスキップされる。
+    let our = our_domain(&current_account_id().await, None).await;
+
+    // Authentication-Results の発行元 (authserv-id) が自組織ドメインと
+    // 一致しない場合、中継が付けた申告結果を採用しない。BEC への供給と
+    // 後段の DMARC ゲートの両方が同じ中立化済み値を見るよう、
+    // 認証シグナルを組み立てる前に適用する。
+    let auth_results_neutralized = env.auth_results.neutralize_untrusted(&our);
+
+    // **中立化後の実際の Authentication-Results を使う**。
     // モックでは None を渡していたが、ここでは実データが得られる。
     let auth = kaname_bec::AuthResults {
         spf: map_auth(env.auth_results.spf),
@@ -399,10 +409,6 @@ pub async fn analyze_raw_email(bytes: &[u8]) -> Result<ImportedEmail, String> {
             }
         }
     }
-
-    // 自組織ドメイン (D44): 設定 `org_domain` → 接続中アカウントから導出。
-    // 未設定・未接続なら空文字で、自己ドメインを前提とする検出は安全にスキップされる。
-    let our = our_domain(&current_account_id().await, None).await;
 
     // 送信者の文体を評価する (アカウント乗っ取り検出)。
     // Date ヘッダから送信時刻 (UTC 時) を取り出す。無ければ評価しない。
@@ -536,6 +542,12 @@ pub async fn analyze_raw_email(bytes: &[u8]) -> Result<ImportedEmail, String> {
     // 構造体にムーブする前に、from/subject を使う評価を先に済ませる。
     // 本文の構造リスクに加え、リンク先の評判判定も併記する。
     let mut render_risks = analyze_body_risks(analysis_text);
+    if auth_results_neutralized {
+        render_risks.push(
+            "認証結果ヘッダの発行元が自組織ドメインと一致しないため、SPF/DKIM/DMARC の申告結果を採用しませんでした"
+                .to_string(),
+        );
+    }
     // D160: 非表示テキスト混入 (hidden text salting) の兆候。
     if html_extract.as_ref().is_some_and(|e| e.hidden_content) {
         render_risks.push(
@@ -12209,13 +12221,22 @@ pub async fn mail_scan_folder(path: String) -> Result<FolderScanResult, String> 
                 }
             },
         };
-        let env = match kaname_render::parse(&bytes) {
+        let mut env = match kaname_render::parse(&bytes) {
             Ok(e) => e,
             Err(e) => {
                 failed.push((file_name, format!("解析失敗: {e}")));
                 continue;
             }
         };
+        if env.auth_results.neutralize_untrusted(&our) {
+            // 走査結果構造には認証中立化の表出先が無いため監査ログ相当の
+            // warn に留める。メールアドレス・件名・ファイル名は PII になり得る
+            // ため出さない (I5)。自組織ドメインのみ記録する。
+            warn!(
+                expected_domain = %our,
+                "信頼できない authserv-id の Authentication-Results を中立化"
+            );
+        }
 
         let from = env
             .from
@@ -13092,6 +13113,74 @@ mod tests {
         assert!(
             self_claim_count(&r) >= 5,
             "認証結果の無いメールは自称警告を維持すべき: {:?}",
+            r.body.render_risks
+        );
+        Ok(())
+    }
+
+    async fn open_store_with_org_domain(test_name: &str, domain: &str) -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("kaname-{test_name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        history_open(
+            dir.join("history.db").to_string_lossy().into_owned(),
+            "00".repeat(32),
+        )
+        .await?;
+        let store = store_slot()
+            .lock()
+            .await
+            .clone()
+            .ok_or("store not opened")?;
+        store
+            .set_setting("local", "org_domain", domain)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// D18: authserv-id が自組織ドメインと一致しない場合、dmarc=pass の
+    /// 申告だけを根拠に自称警告を消してはいけない。
+    #[tokio::test]
+    async fn analyze_raw_email_は第三者authservのdmarc_pass申告で自称警告を消さない(
+    ) -> Result<(), String> {
+        let _serial = test_serial().await;
+        reset_globals().await;
+        open_store_with_org_domain("authserv-mismatch", "example.com").await?;
+        let eml = vendor_headers_eml(Some(concat!(
+            "Authentication-Results: mx.attacker.example; spf=pass smtp.mailfrom=example.com; ",
+            "dkim=pass header.d=example.com; dmarc=pass header.from=example.com",
+        )));
+        let r = analyze_raw_email(&eml).await?;
+        assert!(
+            self_claim_count(&r) >= 5,
+            "第三者 authserv-id の dmarc=pass 申告で自称警告を消してはいけない: {:?}",
+            r.body.render_risks
+        );
+        assert!(
+            r.body.render_risks.iter().any(|risk| risk.contains(
+                "認証結果ヘッダの発行元が自組織ドメインと一致しないため"
+            )),
+            "認証結果を中立化した兆候が表出されるべき: {:?}",
+            r.body.render_risks
+        );
+        Ok(())
+    }
+
+    /// D18: authserv-id が自組織ドメイン (またはそのサブドメイン) に一致する
+    /// 場合は、従来どおり DMARC ゲートが効く。
+    #[tokio::test]
+    async fn analyze_raw_email_は自組織authservならdmarcゲートが効く() -> Result<(), String> {
+        let _serial = test_serial().await;
+        reset_globals().await;
+        open_store_with_org_domain("authserv-match", "example.com").await?;
+        let eml = vendor_headers_eml(Some(concat!(
+            "Authentication-Results: mx.example.com; spf=pass smtp.mailfrom=example.com; ",
+            "dkim=pass header.d=example.com; dmarc=pass header.from=example.com",
+        )));
+        let r = analyze_raw_email(&eml).await?;
+        assert_eq!(
+            self_claim_count(&r),
+            0,
+            "自組織 authserv-id の dmarc=pass では従来どおりゲートが効くべき: {:?}",
             r.body.render_risks
         );
         Ok(())
@@ -15311,9 +15400,17 @@ async fn assess_listing(input: ListingInput<'_>) -> String {
     // 一覧でも Authentication-Results を取得していれば実値を使う。
     // ヘッダが無い経路では全て None — Pass と偽ると認証シグナルが
     // 不当に安全側へ倒れるため。
-    let parsed_auth = auth_results
+    let mut parsed_auth = auth_results
         .map(kaname_render::parse_auth_results_str)
         .unwrap_or_default();
+    if parsed_auth.neutralize_untrusted(our_domain) {
+        // 一覧経路は verdict 文字列しか返せないため表出は warn のみ。
+        // メールアドレス・件名は PII になり得るため出さず、自組織ドメインのみ記録する。
+        warn!(
+            expected_domain = %our_domain,
+            "信頼できない authserv-id の Authentication-Results を一覧判定で中立化"
+        );
+    }
     let req = kaname_bec::AssessmentRequest {
         from_header: &from_header,
         return_path,
