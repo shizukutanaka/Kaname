@@ -5489,12 +5489,69 @@ pub struct AuthResultsHeader {
     /// ヘッダを記述した MTA の識別子 (authserv-id, RFC 8601 §2.2)。
     ///
     /// RFC 8601 §7.1 は、MUA が信頼する authserv-id のリストと照合して
-    /// 結果を受け入れることを要求する。Kaname は受信経路の MTA ドメインを
-    /// まだ設定として持たない (docs/gap-analysis.md D44) ため、現時点では
-    /// **検証ではなく露出のみ**行う — 下流・将来の信頼リスト照合が判別に
-    /// 使えるよう記述元を保持する。ヘッダ値をそのまま信頼する前提は
-    /// 変わらない (docs/threat-model.md §3.15b, gap-analysis D18)。
+    /// 結果を受け入れることを要求する。Kaname では自組織ドメインとの照合を
+    /// `authserv_trust` / `neutralize_untrusted` で行う。期待ドメインの供給は
+    /// 呼び出し側の責務であり、期待ドメインを解決できない経路では照合できない
+    /// (docs/threat-model.md §3.15b, gap-analysis D18)。
     pub authserv_id: Option<String>,
+}
+
+/// Authentication-Results の発行元 (authserv-id) に対する信頼判定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthservTrust {
+    /// 期待ドメイン本人、またはそのサブドメインが発行した認証結果。
+    Trusted,
+    /// 期待ドメインと一致しない、または発行元を名乗らない認証結果。
+    Untrusted,
+    /// 期待ドメインが不明で照合できない。
+    Indeterminate,
+}
+
+impl AuthResultsHeader {
+    /// authserv-id が期待ドメイン (自組織ドメイン) と一致するかを判定する。
+    ///
+    /// 比較は trim・小文字化・末尾ドット除去の後に行い、完全一致または
+    /// サブドメイン (`mta.example.com` vs `example.com`) を信頼する。
+    /// 期待ドメインが空なら照合できないため `Indeterminate`、authserv-id が
+    /// 無ければ発行元不明の結果として `Untrusted` を返す。
+    #[must_use]
+    pub fn authserv_trust(&self, expected_domain: &str) -> AuthservTrust {
+        let expected = normalize_authserv_domain(expected_domain);
+        if expected.is_empty() {
+            return AuthservTrust::Indeterminate;
+        }
+        let Some(authserv_id) = self.authserv_id.as_deref() else {
+            return AuthservTrust::Untrusted;
+        };
+        let authserv_id = normalize_authserv_domain(authserv_id);
+        if authserv_id == expected || authserv_id.ends_with(&format!(".{expected}")) {
+            AuthservTrust::Trusted
+        } else {
+            AuthservTrust::Untrusted
+        }
+    }
+
+    /// 信頼できない発行元の認証結果を中立化する。
+    ///
+    /// `authserv_trust` が `Untrusted` のときだけ、ヘッダが申告する
+    /// SPF/DKIM/DMARC/ARC を全て `AuthResult::None` に戻して `true` を返す。
+    /// ここで中立化する DKIM はヘッダ申告の結果のみであり、kaname-bec 側の
+    /// DKIM 独立暗号検証経路には影響しない。`Trusted` / `Indeterminate` では
+    /// 何も変更せず `false` を返す。
+    pub fn neutralize_untrusted(&mut self, expected_domain: &str) -> bool {
+        if self.authserv_trust(expected_domain) != AuthservTrust::Untrusted {
+            return false;
+        }
+        self.spf = AuthResult::None;
+        self.dkim = AuthResult::None;
+        self.dmarc = AuthResult::None;
+        self.arc = AuthResult::None;
+        true
+    }
+}
+
+fn normalize_authserv_domain(domain: &str) -> String {
+    domain.trim().trim_end_matches('.').to_lowercase()
 }
 
 /// 個別の送信ドメイン認証結果。
@@ -107023,6 +107080,77 @@ mod tests {
         let env = parse(raw).expect("parse should succeed");
         assert_eq!(env.auth_results.dkim, AuthResult::Pass);
         assert_eq!(env.auth_results.authserv_id, None);
+    }
+
+    #[test]
+    fn authserv_trust_は完全一致とサブドメインを信頼する() {
+        let mut h = parse_auth_results_str("mx.example.com; spf=pass");
+        assert_eq!(h.authserv_trust("example.com"), AuthservTrust::Trusted);
+
+        h.authserv_id = Some("example.com".to_string());
+        assert_eq!(h.authserv_trust("example.com"), AuthservTrust::Trusted);
+    }
+
+    #[test]
+    fn authserv_trust_は他ドメインとauthserv欠落を信頼しない() {
+        let mut h = parse_auth_results_str("mx.attacker.example; spf=pass");
+        assert_eq!(h.authserv_trust("example.com"), AuthservTrust::Untrusted);
+        // 前置文字列が似ているだけのドメインはサブドメインではない。
+        h.authserv_id = Some("badexample.com".to_string());
+        assert_eq!(h.authserv_trust("example.com"), AuthservTrust::Untrusted);
+
+        h.authserv_id = None;
+        assert_eq!(h.authserv_trust("example.com"), AuthservTrust::Untrusted);
+    }
+
+    #[test]
+    fn authserv_trust_は期待ドメインが空なら不定() {
+        let h = parse_auth_results_str("mx.attacker.example; spf=pass");
+        assert_eq!(h.authserv_trust(""), AuthservTrust::Indeterminate);
+        assert_eq!(h.authserv_trust("  ...  "), AuthservTrust::Indeterminate);
+    }
+
+    #[test]
+    fn authserv_trust_は大小文字と末尾ドットを正規化する() {
+        let h = parse_auth_results_str("MX.Example.COM.; spf=pass");
+        assert_eq!(h.authserv_trust(" Example.com. "), AuthservTrust::Trusted);
+    }
+
+    fn auth_results_fixture(authserv_id: Option<&str>) -> AuthResultsHeader {
+        AuthResultsHeader {
+            spf: AuthResult::Pass,
+            dkim: AuthResult::Pass,
+            dmarc: AuthResult::Pass,
+            arc: AuthResult::Fail,
+            authserv_id: authserv_id.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn neutralize_untrusted_はuntrustedでのみ認証結果を消す() {
+        let mut h = auth_results_fixture(Some("mx.attacker.example"));
+        assert!(h.neutralize_untrusted("example.com"));
+        assert_eq!(h.spf, AuthResult::None);
+        assert_eq!(h.dkim, AuthResult::None);
+        assert_eq!(h.dmarc, AuthResult::None);
+        assert_eq!(h.arc, AuthResult::None);
+    }
+
+    #[test]
+    fn neutralize_untrusted_はtrustedとindeterminateでは変更しない() {
+        let mut trusted = auth_results_fixture(Some("mx.example.com"));
+        assert!(!trusted.neutralize_untrusted("example.com"));
+        assert_eq!(trusted.spf, AuthResult::Pass);
+        assert_eq!(trusted.dkim, AuthResult::Pass);
+        assert_eq!(trusted.dmarc, AuthResult::Pass);
+        assert_eq!(trusted.arc, AuthResult::Fail);
+
+        let mut indeterminate = auth_results_fixture(Some("mx.attacker.example"));
+        assert!(!indeterminate.neutralize_untrusted(""));
+        assert_eq!(indeterminate.spf, AuthResult::Pass);
+        assert_eq!(indeterminate.dkim, AuthResult::Pass);
+        assert_eq!(indeterminate.dmarc, AuthResult::Pass);
+        assert_eq!(indeterminate.arc, AuthResult::Fail);
     }
 
     #[test]
