@@ -17,6 +17,8 @@ uuid       = { workspace = true }
 chrono     = { workspace = true }
 # bearer_token を Zeroizing で保持 (切断後にヒープへ残さない)
 zeroize    = { workspace = true }
+# SSRF ガードの URL 解釈を reqwest と同じ WHATWG URL 仕様に揃える
+url        = "2.5"
 
 [dev-dependencies]
 
