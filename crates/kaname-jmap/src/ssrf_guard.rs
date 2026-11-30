@@ -42,11 +42,12 @@ pub enum SsrfError {
 /// # 検証手順
 ///
 /// 1. `https://` スキームのみ許可
-/// 2. ホスト名を DNS 解決 (複数 IP がある場合は全て検査)
-/// 3. ループバック (`127.x.x.x`, `::1`) を拒否
-/// 4. リンクローカル (`169.254.x.x`, `fe80::`) を拒否
-/// 5. プライベートアドレス (`10.x`, `172.16-31.x`, `192.168.x`) と共有アドレス空間 (`100.64-127.x`) を拒否
-/// 6. IPv6 ユニークローカル (`fc00::/7`) を拒否
+/// 2. userinfo (`user:pass@`) 付き URL を拒否
+/// 3. 実接続先ホスト名を DNS 解決 (複数 IP がある場合は全て検査)
+/// 4. ループバック (`127.x.x.x`, `::1`) を拒否
+/// 5. リンクローカル (`169.254.x.x`, `fe80::`) を拒否
+/// 6. プライベートアドレス (`10.x`, `172.16-31.x`, `192.168.x`) と共有アドレス空間 (`100.64-127.x`) を拒否
+/// 7. IPv6 ユニークローカル (`fc00::/7`) を拒否
 ///
 /// # 注意
 ///
@@ -62,18 +63,36 @@ pub async fn check_url_for_ssrf(url: &str) -> Result<(), SsrfError> {
         });
     }
 
-    let host = extract_host(url).ok_or_else(|| SsrfError::InvalidUrl(url.to_string()))?;
+    let parsed = parse_https_url(url).ok_or_else(|| SsrfError::InvalidUrl(url.to_string()))?;
+    let host = host_from_url(&parsed).ok_or_else(|| SsrfError::InvalidUrl(url.to_string()))?;
+    let has_userinfo = url_has_userinfo(url, &parsed);
 
     // 難読化 IP 表記を拒否 (16進/8進/10進 integer 表記)
     // 例: 0x7f000001, 2130706433, 0177.0.0.1
     // Rust の標準パーサーは通常形式のみ受け付けるが、明示的に拒否しておく。
-    if is_obfuscated_ip(host) {
+    if is_obfuscated_ip(&host) {
         return Err(SsrfError::InvalidUrl(format!("難読化 IP 表記: {host}")));
     }
 
-    // 数値 IP が直接指定された場合
+    // 数値 IP が直接指定された場合は DNS 解決なしで検査できる。
+    // userinfo で隠されていても host_from_url は実接続先を返すため、
+    // プライベート IP への迂回はここで確実に止める。
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return check_ip(&ip, url);
+        check_ip(&ip, url)?;
+        if has_userinfo {
+            return Err(SsrfError::InvalidUrl(
+                "userinfo を含む URL は拒否".to_string(),
+            ));
+        }
+        return Ok(());
+    }
+
+    // ホスト名の場合も userinfo 付き URL は受け付けない
+    // (DNS 解決前に拒否し、認証情報入りの接続設定を残さない)。
+    if has_userinfo {
+        return Err(SsrfError::InvalidUrl(
+            "userinfo を含む URL は拒否".to_string(),
+        ));
     }
 
     // DNS 解決
@@ -320,23 +339,53 @@ fn is_obfuscated_ip(host: &str) -> bool {
     false
 }
 
-/// URL からホスト名を抽出する (スキーム・ポート・パスを除去)。
-fn extract_host(url: &str) -> Option<&str> {
-    // "https://host:port/path" → "host"
-    let after_scheme = url.strip_prefix("https://")?;
-    let host_and_rest = after_scheme.split('/').next()?;
-    // ポートを除去
-    let host = host_and_rest.split(':').next()?;
-    // IPv6 リテラル [::1] の処理
-    if host.starts_with('[') {
-        after_scheme
-            .split('/')
-            .next()
-            .and_then(|h| h.strip_prefix('['))
-            .and_then(|h| h.split(']').next())
-    } else {
-        Some(host)
+/// URL に userinfo が含まれるかを判定する。
+///
+/// `Url::username()`/`password()` で通常の userinfo を検出する。加えて、
+/// 空の userinfo (`https://@host/`) は url クレートが正規化時に消してしまう
+/// ため、認証局部分の `@` も拒否対象に含める。ホスト解釈には使わず、
+/// userinfo の有無を厳密に拒否するためだけの補助判定。
+pub(crate) fn url_has_userinfo(raw_url: &str, parsed: &url::Url) -> bool {
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return true;
     }
+    let Some((_, after_scheme)) = raw_url.split_once("://") else {
+        return false;
+    };
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    after_scheme[..authority_end].contains('@')
+}
+
+fn parse_https_url(url: &str) -> Option<url::Url> {
+    let parsed = url::Url::parse(url).ok()?;
+    (parsed.scheme() == "https").then_some(parsed)
+}
+
+/// パース済み URL から実際の接続先ホスト名を返す。
+///
+/// 手書きの文字列分割では `https://example.com:443@127.0.0.1/` の
+/// userinfo 部分 (`example.com:443`) をホストと誤認し、実際の接続先
+/// `127.0.0.1` を見逃す。reqwest と同じ WHATWG URL パーサーで解釈し、
+/// `host_str()` が返す真のホストを検査対象にする。
+fn host_from_url(parsed: &url::Url) -> Option<String> {
+    // url クレートの host_str() は IPv6 リテラルを "[::1]" のように
+    // 角括弧付きで返す。`IpAddr::parse` は角括弧を受け付けないため、
+    // 検査前にリテラル表記の外側だけを外す (ホスト名の解釈自体は
+    // host_str() に委ねる)。
+    parsed.host_str().map(|host| {
+        host.strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host)
+            .to_owned()
+    })
+}
+
+/// テスト用に raw URL から実接続先ホスト名を抽出する。
+#[cfg(test)]
+fn extract_host(url: &str) -> Option<String> {
+    host_from_url(&parse_https_url(url)?)
 }
 
 // ============================================================================
@@ -454,15 +503,84 @@ mod tests {
     #[test]
     fn host_extraction() {
         assert_eq!(
-            extract_host("https://example.com/path"),
+            extract_host("https://example.com/path").as_deref(),
             Some("example.com")
         );
         assert_eq!(
-            extract_host("https://example.com:8443/path"),
+            extract_host("https://example.com:8443/path").as_deref(),
             Some("example.com")
         );
-        assert_eq!(extract_host("https://example.com"), Some("example.com"));
+        assert_eq!(
+            extract_host("https://example.com").as_deref(),
+            Some("example.com")
+        );
         assert_eq!(extract_host("http://example.com"), None);
+    }
+
+    #[test]
+    fn host_extraction_userinfoは接続先ホストを返す() {
+        // 修正前は先頭の ':' で切ったため "example.com" を返し、
+        // 実際の接続先 127.0.0.1 を検査しなかった。
+        assert_eq!(
+            extract_host("https://example.com:443@127.0.0.1/").as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            extract_host("https://user:pw@example.com:8443/path").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            extract_host("https://user:pw@[::1]:8443/path").as_deref(),
+            Some("::1")
+        );
+    }
+
+    #[tokio::test]
+    async fn userinfo付きurlは実接続先のプライベートipで拒否される() {
+        let err = check_url_for_ssrf("https://example.com:443@127.0.0.1/")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SsrfError::PrivateAddress { .. }),
+            "userinfo で実ホストを隠した URL は PrivateAddress で拒否: {err}"
+        );
+
+        let err = check_url_for_ssrf("https://user:pw@[::1]:8443/path")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SsrfError::PrivateAddress { .. }),
+            "IPv6 リテラル併用でも実接続先 ::1 を検査する: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn userinfo付きurlは実接続先が公開アドレスでも拒否される() {
+        for url in [
+            "https://user:pw@8.8.8.8:8443/path",
+            "https://user@example.com:8443/path",
+            "https://@8.8.8.8:8443/path",
+        ] {
+            let err = check_url_for_ssrf(url).await.unwrap_err();
+            assert!(
+                matches!(err, SsrfError::InvalidUrl(_)),
+                "{url} は userinfo として拒否: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn 通常のポートパス付きurlは従来どおり通る() {
+        // 直接指定した公開 IP は DNS 解決を伴わないため、外部ネットワークなしで
+        // 「ポート・パス付きの正常 URL を誤って拒否しない」ことを固定できる。
+        assert!(check_url_for_ssrf("https://8.8.8.8:8443/path")
+            .await
+            .is_ok());
+        assert!(
+            check_url_for_ssrf("https://[2606:4700:4700::1111]:8443/path")
+                .await
+                .is_ok()
+        );
     }
 
     #[test]

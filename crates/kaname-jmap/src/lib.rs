@@ -153,6 +153,11 @@ pub struct JmapClient {
 impl JmapClient {
     /// /.well-known/jmap を検出して接続する。
     pub async fn connect(base_url: &str, config: ClientConfig) -> Result<Self, JmapError> {
+        // userinfo 付き base URL は接続自体を拒否する。SSRF ガードが
+        // 実接続先ホストを正しく検査するようになっても、認証情報を含む
+        // エンドポイント設定を受け付けないことで二重に防御する。
+        reject_url_userinfo(base_url)?;
+
         // SSRF: DNS 解決後 IP がプライベートアドレスでないか確認
         ssrf_guard::check_url_for_ssrf(base_url)
             .await
@@ -267,17 +272,19 @@ impl JmapClient {
             .await?;
 
         let status = resp.status();
+        // 502/401 等のエラー応答は JSON problem ではなく HTML や空本文のことがある。
+        // 本文を先にデシリアライズすると本来の HTTP ステータスが失われるため、
+        // 解析前にステータスを含むエラーへ変換する。
+        if !status.is_success() {
+            return Err(JmapError::Http(format!(
+                "JMAP API 呼び出し失敗: HTTP {status}"
+            )));
+        }
+
         let raw: serde_json::Value = resp
             .json()
             .await
             .map_err(|e| JmapError::Deserialize(e.to_string()))?;
-
-        if !status.is_success() {
-            return Err(JmapError::JmapProblem {
-                r#type: raw["type"].as_str().unwrap_or("serverError").into(),
-                description: raw["detail"].as_str().unwrap_or("").into(),
-            });
-        }
 
         Ok(raw["methodResponses"]
             .as_array()
@@ -706,10 +713,42 @@ impl JmapClient {
             .await?;
         // EmailSubmission/set が notCreated で拒否されても transport は
         // 成功を返す — 検査しないと「送信したが実は送信されていない」
-        // になる (D79)
-        check_set_errors(&sub_rs, "sub")?;
+        // になる (D79)。サーバーが送信を明示拒否した場合は、送信済み
+        // フォルダへ Email/import 済みのメールが残らないよう destroy する。
+        if let Err(submission_error) = check_set_errors(&sub_rs, "sub") {
+            if let Err(destroy_error) = self.destroy_imported_email(&email_id).await {
+                return Err(JmapError::Cleanup(format!(
+                    "送信拒否 ({}); 取り込み済みメール {email_id} の削除失敗 ({})",
+                    describe_jmap_error(&submission_error),
+                    describe_jmap_error(&destroy_error)
+                )));
+            }
+            return Err(submission_error);
+        }
 
         Ok(email_id)
+    }
+
+    /// 送信拒否時に送信済みフォルダへ取り込んだメールを削除する。
+    ///
+    /// `EmailSubmission/set` が明示的に拒否した場合にのみ呼ぶ。transport
+    /// エラーではサーバー側で送信が受理済みかどうか不明なため、勝手に
+    /// destroy して送信履歴を消さない。
+    async fn destroy_imported_email(&self, email_id: &str) -> Result<(), JmapError> {
+        let rs = self
+            .call(
+                vec![(
+                    "Email/set".into(),
+                    serde_json::json!({
+                        "accountId": self.account_id,
+                        "destroy": [email_id],
+                    }),
+                    "cleanup".into(),
+                )],
+                &[Session::JMAP_CORE, Session::JMAP_MAIL],
+            )
+            .await?;
+        check_set_errors(&rs, "cleanup")
     }
 
     /// BLOB をアップロードする。
@@ -789,6 +828,13 @@ impl JmapClient {
             .send()
             .await
             .map_err(|e| JmapError::Http(e.to_string()))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(JmapError::Http(format!(
+                "blob アップロード失敗: HTTP {status}"
+            )));
+        }
 
         let json: serde_json::Value = resp
             .json()
@@ -1040,11 +1086,29 @@ pub enum JmapError {
     /// SSRF 攻撃を検出してブロック。
     #[error("SSRF ブロック: {0}")]
     Ssrf(String),
+    /// 送信拒否後に取り込み済みメールの削除へ失敗した。
+    #[error("送信拒否後のクリーンアップ失敗: {0}")]
+    Cleanup(String),
 }
 
 // ============================================================================
 // ユーティリティ
 // ============================================================================
+
+/// URL に userinfo (`https://user:pass@host/`) が含まれる場合は拒否する。
+///
+/// Bearer トークンを送るメールサーバー URL に認証情報を混在させないための
+/// 接続開始時の防御。ホスト検査とは独立に、設定値そのものを拒否する。
+fn reject_url_userinfo(raw_url: &str) -> Result<(), JmapError> {
+    let parsed = url::Url::parse(raw_url)
+        .map_err(|e| JmapError::Ssrf(format!("base_url が URL として不正: {e}")))?;
+    if ssrf_guard::url_has_userinfo(raw_url, &parsed) {
+        return Err(JmapError::Ssrf(
+            "base_url に userinfo を含めることはできません".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// URI テンプレート変数の値をパーセントエンコードする (RFC 3986)。
 ///
@@ -1262,6 +1326,20 @@ fn filename_params(filename: &str) -> (String, String) {
         format!("name*=UTF-8''{enc}"),
         format!("filename*=UTF-8''{enc}"),
     )
+}
+
+/// `JmapProblem` の type だけでなく description も残すための表示用ヘルパー。
+///
+/// `thiserror` の通常表示は type のみで、クリーンアップ失敗の原因となった
+/// サーバー応答 (`notDestroyed` の説明) が呼び出し側から見えなくなる。
+fn describe_jmap_error(error: &JmapError) -> String {
+    match error {
+        JmapError::JmapProblem {
+            r#type,
+            description,
+        } if !description.is_empty() => format!("{type}: {description}"),
+        _ => error.to_string(),
+    }
 }
 
 /// `Email/set`/`Email/import`/`EmailSubmission/set` 等の set 系メソッドの
@@ -1497,6 +1575,85 @@ fn contains_smtp_terminator(body: &str) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+
+    fn jmap_response(method: &str, args: serde_json::Value, call_id: &str) -> String {
+        serde_json::json!({
+            "methodResponses": [[method, args, call_id]]
+        })
+        .to_string()
+    }
+
+    fn mock_content_length(headers: &[u8]) -> usize {
+        String::from_utf8_lossy(headers)
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    value.trim().parse().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0)
+    }
+
+    fn read_mock_request(stream: &mut std::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let content_length = mock_content_length(&buf[..header_end]);
+                if buf.len() >= header_end + 4 + content_length {
+                    break;
+                }
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+            if buf.len() > 1024 * 1024 {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// 最小限の HTTP/1.1 モック。`Connection: close` で 1 接続 1 応答に固定し、
+    /// 受信した生リクエストをチャネルへ返す (外部依存を増やさないため)。
+    fn spawn_mock_http_server(
+        responses: Vec<(u16, String)>,
+    ) -> (String, std::sync::mpsc::Receiver<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let request = read_mock_request(&mut stream);
+                if tx.send(request).is_err() {
+                    return;
+                }
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    502 => "Bad Gateway",
+                    _ => "Status",
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                if stream.write_all(response.as_bytes()).is_err() {
+                    return;
+                }
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), rx)
+    }
 
     fn resp(call_id: &str, args: serde_json::Value) -> MethodResponse {
         MethodResponse {
@@ -1620,6 +1777,42 @@ mod tests {
         // ホストなし/不正 URL も拒否
         assert!(session_url_origin_ok("mail.example.com", "apiUrl", "not a url").is_err());
         assert!(session_url_origin_ok("mail.example.com", "apiUrl", "https:///x").is_err());
+    }
+
+    #[test]
+    fn reject_url_userinfo_は認証情報付きurlを拒否する() {
+        for url in [
+            "https://user@mail.example.com",
+            "https://user:pw@mail.example.com:8443/path",
+            "https://user:pw@[::1]/",
+            "https://@mail.example.com",
+        ] {
+            let err = reject_url_userinfo(url).unwrap_err();
+            assert!(
+                err.to_string().contains("userinfo"),
+                "{url} は userinfo として拒否: {err}"
+            );
+        }
+        assert!(reject_url_userinfo("https://mail.example.com").is_ok());
+        assert!(reject_url_userinfo("https://mail.example.com:8443/path").is_ok());
+    }
+
+    #[tokio::test]
+    async fn connectはbase_urlのuserinfoを接続前に拒否する() {
+        let config = ClientConfig {
+            connect_timeout: Duration::from_millis(50),
+            request_timeout: Duration::from_millis(50),
+            ..ClientConfig::default()
+        };
+        let result = JmapClient::connect("https://user:pw@8.8.8.8", config).await;
+        let err = match result {
+            Err(err) => err,
+            Ok(_) => panic!("userinfo 付き base_url は接続前に拒否されるべき"),
+        };
+        assert!(
+            err.to_string().contains("userinfo"),
+            "接続前の userinfo 拒否が返るべき: {err}"
+        );
     }
 
     /// D84: リトライは冪等メソッドに限る。set 系 (書き込み) を再送すると
@@ -1908,8 +2101,217 @@ mod tests {
         }
     }
 
+    fn test_client_with_base(base_url: &str) -> JmapClient {
+        let api_url = format!("{base_url}/api");
+        let mut client = test_client();
+        client.account_id = "acct".into();
+        client.api_url = api_url.clone();
+        client.session.api_url = api_url;
+        client.session.upload_url = format!("{base_url}/upload");
+        client.session.download_url = format!("{base_url}/download");
+        client
+    }
+
     fn assert_invalid_input(result: Result<String, JmapError>) {
         assert!(matches!(result, Err(JmapError::InvalidInput(_))));
+    }
+
+    fn send_flow_mock_responses(
+        submission_args: serde_json::Value,
+        cleanup_args: serde_json::Value,
+    ) -> Vec<(u16, String)> {
+        vec![
+            (
+                200,
+                jmap_response(
+                    "Mailbox/get",
+                    serde_json::json!({
+                        "accountId": "acct",
+                        "list": [{
+                            "id": "mbx-sent",
+                            "name": "Sent",
+                            "parentId": null,
+                            "role": "sent",
+                            "sortOrder": 0,
+                            "totalEmails": 0,
+                            "unreadEmails": 0,
+                            "totalThreads": 0,
+                            "unreadThreads": 0,
+                            "isSubscribed": true
+                        }]
+                    }),
+                    "mb",
+                ),
+            ),
+            (200, serde_json::json!({ "blobId": "blob-1" }).to_string()),
+            (
+                200,
+                jmap_response(
+                    "Email/import",
+                    serde_json::json!({
+                        "accountId": "acct",
+                        "created": { "d1": { "id": "email-1" } },
+                        "notCreated": {}
+                    }),
+                    "imp",
+                ),
+            ),
+            (
+                200,
+                jmap_response("EmailSubmission/set", submission_args, "sub"),
+            ),
+            (200, jmap_response("Email/set", cleanup_args, "cleanup")),
+        ]
+    }
+
+    #[tokio::test]
+    async fn send_email_送信拒否時は取り込み済みメールをdestroyする() {
+        let responses = send_flow_mock_responses(
+            serde_json::json!({
+                "accountId": "acct",
+                "created": {},
+                "notCreated": {
+                    "s1": { "type": "forbidden", "description": "rejected by policy" }
+                }
+            }),
+            serde_json::json!({
+                "accountId": "acct",
+                "destroyed": ["email-1"],
+                "notDestroyed": {}
+            }),
+        );
+        let (base_url, rx) = spawn_mock_http_server(responses);
+        let client = test_client_with_base(&base_url);
+
+        let err = client
+            .send_email(
+                "sender@example.com",
+                &["recipient@example.com"],
+                "件名",
+                "本文",
+                &[],
+            )
+            .await
+            .unwrap_err();
+
+        match err {
+            JmapError::JmapProblem {
+                r#type,
+                description,
+            } => {
+                assert_eq!(r#type, "forbidden");
+                assert!(description.contains("rejected by policy"));
+            }
+            other => panic!("送信拒否の JMAP エラーが返るべき: {other}"),
+        }
+
+        let requests: Vec<String> = rx.try_iter().collect();
+        assert_eq!(
+            requests.len(),
+            5,
+            "mailbox/upload/import/submit/cleanup の順"
+        );
+        assert!(requests[0].starts_with("POST /api "));
+        assert!(requests[1].starts_with("POST /upload "));
+        assert!(requests[4].contains("\"Email/set\""));
+        assert!(
+            requests[4].contains("\"destroy\":[\"email-1\"]"),
+            "cleanup 呼び出しは取り込み済み ID を destroy するべき: {}",
+            requests[4]
+        );
+    }
+
+    #[tokio::test]
+    async fn send_email_destroy失敗は呼び出し側へ伝える() {
+        let responses = send_flow_mock_responses(
+            serde_json::json!({
+                "accountId": "acct",
+                "created": {},
+                "notCreated": {
+                    "s1": { "type": "forbidden", "description": "rejected by policy" }
+                }
+            }),
+            serde_json::json!({
+                "accountId": "acct",
+                "destroyed": [],
+                "notDestroyed": {
+                    "email-1": { "type": "notFound", "description": "cleanup failed" }
+                }
+            }),
+        );
+        let (base_url, rx) = spawn_mock_http_server(responses);
+        let client = test_client_with_base(&base_url);
+
+        let err = client
+            .send_email(
+                "sender@example.com",
+                &["recipient@example.com"],
+                "件名",
+                "本文",
+                &[],
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, JmapError::Cleanup(_)),
+            "destroy 失敗は Cleanup エラーとして返るべき: {err}"
+        );
+        let text = err.to_string();
+        assert!(text.contains("送信拒否"));
+        assert!(text.contains("削除失敗"));
+        assert!(text.contains("cleanup failed"));
+
+        let requests: Vec<String> = rx.try_iter().collect();
+        assert_eq!(requests.len(), 5);
+        assert!(requests[4].contains("\"destroy\":[\"email-1\"]"));
+    }
+
+    #[tokio::test]
+    async fn callはエラーステータスを本文解析前に返す() {
+        let (base_url, _rx) =
+            spawn_mock_http_server(vec![(502, "<html>Bad Gateway</html>".into())]);
+        let client = test_client_with_base(&base_url);
+
+        let err = client
+            .call(
+                vec![(
+                    "Email/set".into(),
+                    serde_json::json!({ "accountId": "acct" }),
+                    "write".into(),
+                )],
+                &[Session::JMAP_CORE, Session::JMAP_MAIL],
+            )
+            .await
+            .unwrap_err();
+
+        match err {
+            JmapError::Http(message) => {
+                assert!(
+                    message.contains("HTTP 502"),
+                    "HTTP ステータスを保持するべき: {message}"
+                );
+            }
+            other => panic!("デシリアライズ失敗ではなく HTTP エラーが返るべき: {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_blobはエラーステータスを本文解析前に返す() {
+        let (base_url, _rx) = spawn_mock_http_server(vec![(401, "not json".into())]);
+        let client = test_client_with_base(&base_url);
+
+        let err = client.upload_blob(b"data").await.unwrap_err();
+
+        match err {
+            JmapError::Http(message) => {
+                assert!(
+                    message.contains("HTTP 401"),
+                    "HTTP ステータスを保持するべき: {message}"
+                );
+            }
+            other => panic!("デシリアライズ失敗ではなく HTTP エラーが返るべき: {other}"),
+        }
     }
 
     #[tokio::test]
