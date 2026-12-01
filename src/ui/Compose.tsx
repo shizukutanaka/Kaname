@@ -9,6 +9,7 @@
 
 import { createSignal, createEffect, createMemo, For, Show } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
+import { t } from "../i18n";
 
 // D1 Phase 3: MLS 会話が成立している相手 (kaname-ui::commands::MlsPeer)
 interface MlsPeer {
@@ -71,11 +72,19 @@ export const Compose = (props: ComposeProps) => {
           "oobv_recommend",
           { req: { email_body: b } },
         );
+        // バックエンドは文言ではなく i18n キーを返す。表示文言は
+        // ロケールカタログ側で決める (未対応言語でもキー解釈は同じ)。
+        // 新しいバックエンドは i18n キーを返す。旧モック/旧 wire shape が
+        // level だけを返す場合も、従来どおり level で助言を出す。
+        const strong = res.message_i18n_key === "oobv.recommend.strong" ||
+          (!res.message_i18n_key && res.level === "Strong");
+        const optional = res.message_i18n_key === "oobv.recommend.optional" ||
+          (!res.message_i18n_key && res.level === "Optional");
         setAdvice(
-          res.level === "Strong"
-            ? "本文が送金要求・急迫表現を含み、受信側で別経路確認が必要と判断される可能性が高い内容です"
-            : res.level === "Optional"
-              ? "本文の内容は受信側で別経路確認が推奨される可能性があります"
+          strong
+            ? t("compose.oobvStrong")
+            : optional
+              ? t("compose.oobvOptional")
               : null,
         );
       } catch {

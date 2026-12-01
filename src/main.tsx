@@ -26,6 +26,8 @@ import { SecurityDashboard }   from "./ui/SecurityDashboard";
 import { EmlImport }           from "./ui/EmlImport";
 import { MailConnect }         from "./ui/MailConnect";
 import { Onboarding }          from "./ui/Onboarding";
+import { Settings }            from "./ui/Settings";
+import { t }                   from "./i18n";
 
 // ── 型定義 ──
 
@@ -36,7 +38,8 @@ type View =
   // JMAP サーバへ接続して実際にメールを受信する画面
   | "connect"
   | "compose"
-  | "eml_import";
+  | "eml_import"
+  | "settings";
 
 interface AppState {
   initialized:    boolean;
@@ -149,7 +152,7 @@ const App = () => {
       }}>
         要
       </div>
-      <div style={{ "font-size": "13px" }}>Kaname を起動中...</div>
+      <div style={{ "font-size": "13px" }}>{t("app.loading")}</div>
       <style>{`@keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.3} }`}</style>
     </div>
   );
@@ -168,7 +171,7 @@ const App = () => {
       "font-family": "-apple-system, 'Hiragino Sans', system-ui, sans-serif",
     }}>
       <div style={{ "font-size": "32px" }}>⚠</div>
-      <div style={{ "font-size": "15px", "font-weight": "500" }}>起動エラー</div>
+      <div style={{ "font-size": "15px", "font-weight": "500" }}>{t("app.errorTitle")}</div>
       <div style={{
         "font-size": "12px",
         "font-family": "monospace",
@@ -192,7 +195,7 @@ const App = () => {
           "margin-top": "8px",
         }}
       >
-        再起動
+        {t("app.restart")}
       </button>
     </div>
   );
@@ -213,8 +216,8 @@ const App = () => {
       "justify-content": "center",
       gap: "4px",
       "z-index": "9999",
-    }} role="navigation" aria-label="メイン">
-      {(["inbox", "compose", "connect", "security", "eml_import"] as View[]).map(v => (
+    }} role="navigation" aria-label={t("nav.ariaMain")}>
+      {(["inbox", "compose", "connect", "security", "eml_import", "settings"] as View[]).map(v => (
         <button
           onClick={() => setState(s => ({ ...s, activeView: v }))}
           style={{
@@ -233,7 +236,7 @@ const App = () => {
             cursor: "pointer",
           }}
         >
-          {{ inbox:"受信トレイ", compose:"作成", connect:"サーバ接続", security:"セキュリティ", eml_import:"ファイル解析" }[v]}
+          {{ inbox:t("nav.inbox"), compose:t("nav.compose"), connect:t("nav.connect"), security:t("nav.security"), eml_import:t("nav.emlImport"), settings:t("nav.settings") }[v]}
         </button>
       ))}
     </div>
@@ -269,6 +272,9 @@ const App = () => {
           </Show>
           <Show when={state().activeView === "eml_import"}>
             <EmlImport />
+          </Show>
+          <Show when={state().activeView === "settings"}>
+            <Settings />
           </Show>
           <NavBar />
         </div>

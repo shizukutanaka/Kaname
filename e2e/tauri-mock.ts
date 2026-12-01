@@ -134,6 +134,9 @@ const STORED = [
 export interface MockOverrides {
   /** `settings_is_onboarded` の戻り値。false でオンボーディングが出る。 */
   onboarded?: boolean;
+  /** UI 言語の保存済み設定。既定は既存日本語 UI を検証するため "ja"。
+      null を渡すと保存済み設定なし (OS 言語判定) を試す。 */
+  uiLocale?: "ja" | "en" | null;
   /** `mail_fetch` を失敗させてオフライン経路 (mail_list_stored) を試す。 */
   mailFetchFails?: boolean;
   /** `oobv_recommend` の戻り値。 */
@@ -181,6 +184,11 @@ export async function installTauriMock(page: Page, ov: MockOverrides = {}) {
       // mockIPC (@tauri-apps/api/mocks) と同じ内部構造。
       // @tauri-apps/api のグローバル型はこのコンテキストでは読み込まれない
       // ため、内部 API の形だけをローカルに宣言する。
+      // 既存 E2E は日本語 UI を検査するため、保存済み設定として ja を置く。
+      // OS 言語判定そのものを試すテストは uiLocale:null でこの保存を外せる。
+      if (ov.uiLocale !== null) {
+        window.localStorage.setItem("kaname.locale", ov.uiLocale ?? "ja");
+      }
       const w = window as unknown as {
         __TAURI_INTERNALS__: Record<string, unknown>;
         __TAURI_EVENT_PLUGIN_INTERNALS__: Record<string, unknown>;
@@ -280,8 +288,13 @@ export async function installTauriMock(page: Page, ov: MockOverrides = {}) {
           }
           case "mail_connect":
             return { account_id: "acc-1", mailboxes: [["mbx-inbox", "受信トレイ", 2]] };
-          case "oobv_recommend":
-            return { level: ov.oobvLevel ?? "None", message_i18n_key: "" };
+          case "oobv_recommend": {
+            const level = ov.oobvLevel ?? "None";
+            const key = level === "Strong" ? "oobv.recommend.strong"
+              : level === "Optional" ? "oobv.recommend.optional"
+              : "oobv.recommend.none";
+            return { level, message_i18n_key: key };
+          }
           case "mail_dlp_precheck":
             return { warnings: ov.dlpWarnings ?? [] };
           // 添付経路 (D107): 未登録だと default:null に落ちて

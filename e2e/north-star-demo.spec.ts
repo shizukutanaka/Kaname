@@ -177,3 +177,22 @@ test("未オンボーディング時はオンボーディングが表示され�
   await expect(page.getByText("Q2予算レビューのお願い")).toBeHidden();
   await page.close();
 });
+
+// ── テスト 10: 言語切替 ─────────────────────────────────────────────
+
+test("設定画面で日本語と英語を切り替えると表示が変わる", async ({ page }) => {
+  await page.getByRole("button", { name: "設定", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "設定" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "表示言語" })).toBeVisible();
+
+  await page.getByRole("radio", { name: "English", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Settings" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Display language" })).toBeVisible();
+  await expect(page.locator("html")).toHaveAttribute("lang", "en");
+  await expect(page.getByRole("button", { name: "Inbox", exact: true })).toBeVisible();
+
+  await page.getByRole("radio", { name: "日本語", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "設定" })).toBeVisible();
+  await expect(page.locator("html")).toHaveAttribute("lang", "ja");
+  await expect(page.getByRole("button", { name: "受信トレイ", exact: true }).first()).toBeVisible();
+});

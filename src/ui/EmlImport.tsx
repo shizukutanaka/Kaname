@@ -38,6 +38,8 @@ interface ImportedEmail {
   oobv_level: string;
   /** 上記の人間可読メッセージ (oobv_level === "none" のときは空文字列)。 */
   oobv_message: string;
+  /** `oobv_message` に対応するロケール非依存キー (v0.7.2 以降)。 */
+  oobv_message_key?: string;
   deepfake_advisory: DeepfakeAdvisory;
   /** MLS エンベロープの処理イベント (D1 Phase 4)。旧モックでは欠落可。 */
   mls_events?: string[];
@@ -388,6 +390,7 @@ export function EmlImport() {
                 <OobvCeremony
                   level={r().oobv_level}
                   message={r().oobv_message}
+                  messageKey={r().oobv_message_key}
                   emailId={path()}
                   sender={r().from}
                 />
