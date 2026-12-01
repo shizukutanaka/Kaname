@@ -142,14 +142,25 @@ test("prefers-reduced-motion でアニメーションが停止する", async ({ 
 
 // ── テスト 8: 言語宣言 ──────────────────────────────────────────────
 
-// i18n 基盤は E9 で削除済み — UI は日本語固定。スクリーンリーダーが正しい
-// 発話規則を使えるよう <html lang="ja"> が常に宣言されていることを保証する。
-test("html lang が ja に固定されている", async ({ browser }) => {
+// 保存済みの言語設定は OS/ブラウザ locale より優先される。既定のモックは
+// 既存日本語 UI を固定するため保存済み設定 "ja" を入れる。
+test("保存済み ja は OS の en-US より優先され html lang に反映される", async ({ browser }) => {
   const context = await browser.newContext({ locale: "en-US" });
   const page = await context.newPage();
   await installTauriMock(page);
   await page.goto("/");
   await expect(page.locator("html")).toHaveAttribute("lang", "ja");
+  await context.close();
+});
+
+// 保存済み設定がなければ OS/ブラウザ locale を使う。en-US なら UI も en。
+test("保存済み設定がなければ OS の en-US で html lang とナビが en になる", async ({ browser }) => {
+  const context = await browser.newContext({ locale: "en-US" });
+  const page = await context.newPage();
+  await installTauriMock(page, { uiLocale: null });
+  await page.goto("/");
+  await expect(page.locator("html")).toHaveAttribute("lang", "en");
+  await expect(page.getByRole("button", { name: "Inbox", exact: true })).toBeVisible();
   await context.close();
 });
 

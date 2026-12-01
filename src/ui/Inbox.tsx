@@ -15,6 +15,7 @@
 import { createSignal, createEffect, For, Show, Switch, Match } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import { OobvCeremony } from "./OobvCeremony";
+import { currentLocale, t, type MessageKey } from "../i18n";
 
 // ============================================================================
 // 型定義
@@ -113,6 +114,8 @@ interface OpenedEmail {
   oobv_level: string;
   /** 上記の人間可読メッセージ (oobv_level === "none" のときは空文字列)。 */
   oobv_message: string;
+  /** `oobv_message` に対応するロケール非依存キー (v0.7.2 以降)。 */
+  oobv_message_key?: string;
   deepfake_advisory: DeepfakeAdvisory;
   /** MLS エンベロープの処理イベント (D1 Phase 4)。旧モックでは欠落可。 */
   mls_events?: string[];
@@ -145,11 +148,11 @@ const BecBadge = (props: { verdict: string | null }) => {
     // がそのまま UI に漏れていた。
     UNKNOWN:    "#8B96A5",
   };
-  const labels: Record<string, string> = {
-    ADVISORY:   "要確認",
-    SUSPICIOUS: "不審",
-    DANGEROUS:  "危険",
-    UNKNOWN:    "判定失敗",
+  const labels: Record<string, MessageKey> = {
+    ADVISORY:   "bec.advisory",
+    SUSPICIOUS: "bec.suspicious",
+    DANGEROUS:  "bec.dangerous",
+    UNKNOWN:    "bec.unknown",
   };
   const color = colors[props.verdict] || "#8B96A5";
   return (
@@ -164,7 +167,7 @@ const BecBadge = (props: { verdict: string | null }) => {
       "font-weight": "600",
       "letter-spacing": "0.05em",
     }}>
-      {labels[props.verdict] || props.verdict}
+      {labels[props.verdict] ? t(labels[props.verdict]) : props.verdict}
     </span>
   );
 };
@@ -182,7 +185,7 @@ const MlsBadge = () => (
     "font-size": "10px",
     "font-family": "monospace",
     "padding": "1px 6px",
-  }} title="MLS E2E 暗号化">
+  }} title={t("mls.badgeTitle")}>
     E2E
   </span>
 );
@@ -224,12 +227,11 @@ export const formatDate = (iso: string | null): string => {
   const now = new Date();
   const diff = (now.getTime() - d.getTime()) / 1000;
 
-  if (diff < 60)     return "今";
-  if (diff < 3600)   return `${Math.floor(diff / 60)}分前`;
-  if (diff < 86400)  return `${Math.floor(diff / 3600)}時間前`;
+  if (diff < 60)     return t("date.now");
+  if (diff < 3600)   return t("date.minutesAgo", { count: Math.floor(diff / 60) });
+  if (diff < 86400)  return t("date.hoursAgo", { count: Math.floor(diff / 3600) });
   if (diff < 604800) {
-    const days = ["日","月","火","水","木","金","土"];
-    return days[d.getDay()];
+    return new Intl.DateTimeFormat(currentLocale() === "ja" ? "ja-JP" : "en-US", { weekday: "short" }).format(d);
   }
   return `${d.getMonth() + 1}/${d.getDate()}`;
 };
@@ -324,7 +326,7 @@ const EmailItem = (props: {
           "text-overflow": "ellipsis",
           "margin-bottom": "2px",
         }}>
-          {email.subject || "(件名なし)"}
+          {email.subject || t("inbox.noSubject")}
         </div>
 
         {/* 3行目: プレビュー */}
@@ -405,7 +407,7 @@ export const EmailDetailPanel = (props: {
 
   const handleTrash = async () => {
     if (!props.emailId || trashing()) return;
-    if (!confirm("このメールをゴミ箱に移動しますか?")) return;
+    if (!confirm(t("detail.confirmTrash"))) return;
     setTrashing(true);
     setTrashError(null);
     try {
@@ -422,14 +424,14 @@ export const EmailDetailPanel = (props: {
   const handleVerify = async () => {
     const email = opened();
     if (!email || verifying()) return;
-    if (!confirm("電話などの帯域外手段で本人確認が取れましたか?\n確認済みにすると、今後このアドレスからのメールは信頼度が上がります。")) return;
+    if (!confirm(t("detail.confirmVerified"))) return;
     setVerifying(true);
     setVerifiedMsg(null);
     try {
       await invoke("history_mark_verified", { email: extractEmailAddr(email.from) });
-      setVerifiedMsg("確認済みにしました。今後のメールからこの信頼を反映します。");
+      setVerifiedMsg(t("detail.verifiedDone"));
     } catch (e) {
-      setVerifiedMsg(`失敗しました: ${String(e)}`);
+      setVerifiedMsg(t("detail.verifyFailedPrefix", { message: String(e) }));
     } finally {
       setVerifying(false);
     }
@@ -446,11 +448,11 @@ export const EmailDetailPanel = (props: {
       }>("mail_download_attachment", { emailId: props.emailId, blobId: ref.blobId });
       setDownloadMsg(
         result.is_dangerous
-          ? `⚠ 危険と判定されたため保存しませんでした: ${result.risks.join(", ")}`
-          : `保存しました: ${result.saved_path}`
+          ? t("detail.downloadBlocked", { risks: result.risks.join(", ") })
+          : t("detail.downloadSaved", { path: result.saved_path ?? "" })
       );
     } catch (e) {
-      setDownloadMsg(`ダウンロードに失敗しました: ${String(e)}`);
+      setDownloadMsg(t("detail.downloadFailed", { message: String(e) }));
     } finally {
       setDownloading(null);
     }
@@ -478,7 +480,7 @@ export const EmailDetailPanel = (props: {
             cursor: trashing() ? "not-allowed" : "pointer", opacity: trashing() ? 0.6 : 1,
           }}
         >
-          {trashing() ? "削除中..." : "🗑 ゴミ箱へ"}
+          {trashing() ? t("detail.deleting") : t("detail.trash")}
         </button>
         <button
           onClick={props.onClose}
@@ -487,7 +489,7 @@ export const EmailDetailPanel = (props: {
             "border-radius": "6px", padding: "5px 12px", "font-size": "12px", cursor: "pointer",
           }}
         >
-          ✕ 閉じる
+          {t("detail.close")}
         </button>
       </div>
 
@@ -499,7 +501,7 @@ export const EmailDetailPanel = (props: {
           background: "#FF6B7012",
           "border-bottom": "0.5px solid #FF6B7040",
         }}>
-          ゴミ箱への移動に失敗しました: {trashError()}
+          {t("detail.trashFailedPrefix", { message: trashError() ?? "" })}
         </div>
       </Show>
 
@@ -522,13 +524,13 @@ export const EmailDetailPanel = (props: {
             color: bec()!.bec_verdict === "DANGEROUS" ? "#FF6B70" : "#F5A623",
           }}>
             ⚠ {bec()!.bec_verdict === "DANGEROUS"
-              ? "このメールは差出人を証明できません — BEC 攻撃の可能性があります"
-              : "このメールについて注意が必要な点があります"}
+              ? t("detail.becDanger")
+              : t("detail.becCaution")}
           </div>
           <div style={{ flex: "1" }} />
           <Show when={bec()!.bec_signals.length > 0}>
             <span style={{ "font-size": "11px", color: "#8B96A5" }}>
-              検出シグナル: {bec()!.bec_signals.join(", ")}
+              {t("detail.signals", { signals: bec()!.bec_signals.join(", ") })}
             </span>
           </Show>
           <button
@@ -540,7 +542,7 @@ export const EmailDetailPanel = (props: {
               cursor: verifying() ? "not-allowed" : "pointer", "white-space": "nowrap",
             }}
           >
-            {verifying() ? "処理中..." : "本人確認済みにする"}
+            {verifying() ? t("detail.processing") : t("detail.markVerified")}
           </button>
         </div>
       </Show>
@@ -558,7 +560,7 @@ export const EmailDetailPanel = (props: {
             display: "flex", "align-items": "center", "justify-content": "center",
             color: "#8B96A5", "font-size": "14px",
           }}>
-            読み込み中...
+            {t("inbox.loading")}
           </div>
         </Show>
 
@@ -568,10 +570,10 @@ export const EmailDetailPanel = (props: {
           <Show when={bec()!.attachments.some(a => a.is_dangerous) || bec()!.dlp_findings.length > 0}>
             <div style={{ padding: "8px 16px", "font-size": "12px", color: "#E5A500", background: "#E5A50012", "border-bottom": "0.5px solid #E5A50040" }}>
               <For each={bec()!.attachments.filter(a => a.is_dangerous)}>
-                {a => <div>⚠ 危険な添付: {a.filename} — {a.risks.join(", ")}</div>}
+                {a => <div>{t("detail.dangerousAttachment", { filename: a.filename, risks: a.risks.join(", ") })}</div>}
               </For>
               <For each={bec()!.dlp_findings}>
-                {f => <div>🔒 機微情報: {f}</div>}
+                {f => <div>{t("detail.sensitiveInfo", { finding: f })}</div>}
               </For>
             </div>
           </Show>
@@ -580,6 +582,7 @@ export const EmailDetailPanel = (props: {
               <OobvCeremony
                 level={bec()!.oobv_level}
                 message={bec()!.oobv_message}
+                messageKey={bec()!.oobv_message_key}
                 emailId={props.emailId ?? ""}
                 sender={bec()!.from}
               />
@@ -596,12 +599,12 @@ export const EmailDetailPanel = (props: {
                   background: strong ? "#FF6B7012" : "#F5A62312",
                   "border-bottom": `0.5px solid ${strong ? "#FF6B7040" : "#F5A62340"}`,
                 }}>
-                  🎭 音声/動画添付 ({adv.affected_attachments.map(a => a.filename).join(", ")})
-                  {adv.has_financial_context && " があり、送金・認証情報に関する本文です"}
+                  {t("detail.deepfakeBase", { filenames: adv.affected_attachments.map(a => a.filename).join(", ") })}
+                  {adv.has_financial_context && t("detail.deepfakeFinancial")}
                   {adv.recommended_action === "OobvBeforePlay" &&
-                    " — 再生前に電話など別経路で本人確認することを強く推奨します"}
+                    t("detail.deepfakeOobv")}
                   {adv.recommended_action === "PlayInSandbox" &&
-                    " — 実行環境の制約により、再生は自己責任で行ってください"}
+                    t("detail.deepfakeSandbox")}
                 </div>
               );
             })()}
@@ -626,7 +629,7 @@ export const EmailDetailPanel = (props: {
                           cursor: downloading() === a.filename ? "not-allowed" : "pointer",
                         }}
                       >
-                        {downloading() === a.filename ? "取得中..." : "ダウンロード"}
+                        {downloading() === a.filename ? t("detail.downloading") : t("detail.download")}
                       </button>
                     </Show>
                   </div>
@@ -667,15 +670,15 @@ export const EmailDetailPanel = (props: {
                 "font-weight": "600", "font-size": "12px", color: "#00B368",
                 "margin-bottom": "4px",
               }}>
-                復号された本文 (E2E — サーバでは読めない内容)
+                {t("detail.decryptedBody")}
               </div>
               <For each={bec()!.mls_plaintexts}>
-                {(t) => (
+                {(plaintext) => (
                   <pre style={{
                     "font-size": "13px", color: "#D0D5DD",
                     "white-space": "pre-wrap", "font-family": "inherit",
                     margin: "0", "line-height": "1.6",
-                  }}>{t}</pre>
+                  }}>{plaintext}</pre>
                 )}
               </For>
             </div>
@@ -693,7 +696,7 @@ export const EmailDetailPanel = (props: {
               "line-height": "1.6",
             }}>
               <div style={{ "font-weight": "600", "margin-bottom": "4px" }}>
-                本文の解析で注意点が見つかりました
+                {t("detail.renderRisksTitle")}
               </div>
               <For each={body()!.render_risks}>
                 {(risk) => <div>・{risk}</div>}
@@ -716,7 +719,7 @@ export const EmailDetailPanel = (props: {
               border: "none",
               background: "transparent",
             }}
-            title="メール本文"
+            title={t("detail.mailBodyTitle")}
           />
         </Show>
 
@@ -725,7 +728,7 @@ export const EmailDetailPanel = (props: {
             display: "flex", "align-items": "center", "justify-content": "center",
             height: "100%", color: "#8B96A5",
           }}>
-            {openError() ?? "メールを読み込めませんでした"}
+            {openError() ?? t("detail.openFailed")}
           </div>
         </Show>
       </div>
@@ -989,9 +992,9 @@ export const Inbox = (props: { becAlerts?: number }) => {
         {(() => {
           const bec = props.becAlerts ?? 0;
           const [text, color] =
-            offline()        ? ["オフライン — 保存済みを表示", "#8B96A5"] :
-            bec > 0          ? [`警戒メール ${bec} 件`, "#FF6B70"] :
-                               ["全サブシステム正常", "#00B368"];
+            offline()        ? [t("inbox.statusOffline"), "#8B96A5"] :
+            bec > 0          ? [t("inbox.statusBecAlerts", { count: bec }), "#FF6B70"] :
+                               [t("inbox.statusOk"), "#00B368"];
           return (
             <div style={{
               padding: "12px 16px",
@@ -1033,13 +1036,13 @@ export const Inbox = (props: { becAlerts?: number }) => {
             "font-weight": "600",
             "margin-bottom": "8px",
           }}>
-            {selectedMbxInfo()?.name || "受信トレイ"}
+            {selectedMbxInfo()?.name || t("inbox.defaultMailbox")}
           </h1>
           {/* 検索バー — 保存済みメールを対象に検索する。
               従来はハンドラが未バインドで「飾り」だった (D10)。 */}
           <input
             type="text"
-            placeholder="検索..."
+            placeholder={t("inbox.searchPlaceholder")}
             value={searchQuery()}
             onInput={(e) => setSearchQuery(e.currentTarget.value)}
             onKeyDown={(e) => { if (e.key === "Enter") void runSearch(); }}
@@ -1063,7 +1066,7 @@ export const Inbox = (props: { becAlerts?: number }) => {
             padding: "6px 16px", "font-size": "11px", color: "#F5A623",
             background: "#F5A62312", "border-bottom": "0.5px solid #F5A62340",
           }}>
-            サーバに接続できないため、保存済みのメールを表示しています
+            {t("inbox.offlineBanner")}
           </div>
         </Show>
 
@@ -1073,7 +1076,7 @@ export const Inbox = (props: { becAlerts?: number }) => {
             padding: "6px 16px", "font-size": "11px", color: "#F5A623",
             background: "#F5A62312", "border-bottom": "0.5px solid #F5A62340",
           }}>
-            ローカル履歴に保存できなかったメールが {saveFailureCount()} 件あります。オフライン表示・検索・送信者判定に反映されない場合があります
+            {t("inbox.saveFailureBanner", { count: saveFailureCount() })}
           </div>
         </Show>
 
@@ -1085,7 +1088,7 @@ export const Inbox = (props: { becAlerts?: number }) => {
                 display: "flex", "align-items": "center", "justify-content": "center",
                 height: "200px", color: "#8B96A5", "font-size": "13px",
               }}>
-                読み込み中...
+                {t("inbox.loading")}
               </div>
             </Match>
             <Match when={error()}>
@@ -1093,7 +1096,7 @@ export const Inbox = (props: { becAlerts?: number }) => {
                 padding: "20px", color: "#FF6B70", "font-size": "13px",
                 "text-align": "center",
               }}>
-                エラー: {error()}
+                {t("inbox.errorPrefix", { message: error() ?? "" })}
               </div>
             </Match>
             <Match when={emails().length === 0 && !loading()}>
@@ -1103,7 +1106,7 @@ export const Inbox = (props: { becAlerts?: number }) => {
                 height: "200px", gap: "8px",
               }}>
                 <div style={{ "font-size": "32px", opacity: "0.3" }}>📭</div>
-                <div style={{ color: "#8B96A5", "font-size": "13px" }}>メールなし</div>
+                <div style={{ color: "#8B96A5", "font-size": "13px" }}>{t("inbox.empty")}</div>
               </div>
             </Match>
             <Match when={true}>
@@ -1133,7 +1136,7 @@ export const Inbox = (props: { becAlerts?: number }) => {
                     cursor: loadingMore() ? "default" : "pointer",
                   }}
                 >
-                  {loadingMore() ? "読み込み中…" : "さらに読み込む"}
+                  {loadingMore() ? t("inbox.loadingMore") : t("inbox.loadMore")}
                 </button>
               </Show>
             </Match>
@@ -1155,7 +1158,7 @@ export const Inbox = (props: { becAlerts?: number }) => {
             gap: "12px",
           }}>
             <div style={{ "font-size": "48px", opacity: "0.2" }}>✉</div>
-            <div style={{ "font-size": "14px" }}>メールを選択してください</div>
+            <div style={{ "font-size": "14px" }}>{t("inbox.selectMessage")}</div>
           </div>
         }
       >

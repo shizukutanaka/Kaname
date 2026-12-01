@@ -137,10 +137,11 @@ let guard = lock.read().unwrap_or_else(|e| e.into_inner());
 
 ### UI 文字列
 
-UI 文言はコンポーネント内の日本語ハードコード文字列が正規。
-i18n 基盤 (`src/i18n.ts` + `src/locales/`、Rust 側の kaname-i18n) は
-いずれも呼び出し実績ゼロのため削除済み (E9/D19)。多言語化が必要になったら
-git 履歴から復元すること。
+UI 文言の正規は `src/i18n/locales/ja.json` / `en.json`。表示は
+`src/i18n/index.ts` の `t()` を使い、言語判定は保存済み設定
+(`localStorage.kaname.locale`) > OS 言語 > 英語。第1段でキー化済みなのは
+ナビゲーション・受信箱まわり・設定画面・OOBV/バックエンドキー経路であり、
+残りの画面・Rust エラー文字列には日本語ハードコードが残る。
 
 ---
 

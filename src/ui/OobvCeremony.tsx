@@ -11,6 +11,7 @@
 
 import { createSignal, For, Show } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
+import { t, translateBackendKey } from "../i18n";
 
 interface OobvStartResponse {
   ceremony_id: string;
@@ -26,34 +27,52 @@ interface OobvVerifyResponse {
   message_i18n_key: string;
 }
 
-function resultText(state: CeremonyState): { text: string; ok: boolean } {
+function resultText(state: CeremonyState, key: string): { text: string; ok: boolean } {
+  const translated = translateBackendKey(key);
   switch (state) {
     case "Verified":
-      return { text: "✓ 本人確認が取れました", ok: true };
+      return { text: translated ?? t("oobv.result.verified"), ok: true };
     case "Mismatch":
-      return { text: "✗ 単語が一致しませんでした — 送信者が本人ではない可能性があります", ok: false };
+      return { text: translated ?? t("oobv.result.mismatch"), ok: false };
     case "Expired":
-      return { text: "合い言葉の有効期限が切れました。もう一度開始してください", ok: false };
+      return { text: translated ?? t("oobv.result.expired"), ok: false };
     case "Locked":
-      return { text: "試行回数の上限に達しました。もう一度開始してください", ok: false };
+      return { text: translated ?? t("oobv.result.locked"), ok: false };
     default:
-      return { text: "確認待ちです", ok: false };
+      return { text: translated ?? t("oobv.result.pending"), ok: false };
   }
 }
 
 export function OobvCeremony(props: {
   level: string;
   message: string;
+  messageKey?: string;
   emailId: string;
   sender: string;
 }) {
   const [ceremony, setCeremony] = createSignal<OobvStartResponse | null>(null);
   const [word, setWord] = createSignal("");
-  const [result, setResult] = createSignal<CeremonyState | null>(null);
+  const [result, setResult] = createSignal<OobvVerifyResponse | null>(null);
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
 
   const strong = () => props.level === "strong";
+  // 新しい OpenedEmail は i18n キーを返す。旧 wire shape (本文だけ) との
+  // 互換のため、キーが無いときは Rust 側定型文との一致で翻訳し、
+  // それ以外の backend 由来メッセージは文言を変えず表示する。
+  const recommendationText = () => {
+    if (props.messageKey) {
+      const translated = translateBackendKey(props.messageKey);
+      if (translated !== null) return translated;
+    }
+    if (props.message === "送金・認証情報・重要な意思決定に関わる内容です。返信の前に、電話などメール以外の手段で送信者に必ず確認してください。") {
+      return t("oobv.recommend.strong");
+    }
+    if (props.message === "念のため、電話や別の連絡手段で送信者に確認することをお勧めします。") {
+      return t("oobv.recommend.optional");
+    }
+    return props.message;
+  };
 
   const start = async () => {
     setBusy(true);
@@ -81,7 +100,7 @@ export function OobvCeremony(props: {
       const r = await invoke<OobvVerifyResponse>("oobv_verify", {
         req: { ceremony_id: c.ceremony_id, user_word: w },
       });
-      setResult(r.state);
+      setResult(r);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -101,7 +120,7 @@ export function OobvCeremony(props: {
       "margin-bottom": "12px",
       "font-weight": strong() ? "600" : "400",
     }}>
-      📞 {props.message}
+      📞 {recommendationText()}
 
       <Show when={!ceremony()}>
         <div style={{ "margin-top": "8px" }}>
@@ -117,7 +136,7 @@ export function OobvCeremony(props: {
               cursor: busy() ? "default" : "pointer",
             }}
           >
-            {busy() ? "開始中..." : "電話で確認を開始"}
+            {busy() ? t("oobv.starting") : t("oobv.start")}
           </button>
         </div>
       </Show>
@@ -126,9 +145,7 @@ export function OobvCeremony(props: {
         {(c) => (
           <div style={{ "margin-top": "8px", "font-weight": "400" }}>
             <div style={{ "margin-bottom": "6px" }}>
-              送信者に電話など別の手段で連絡し、次の合い言葉の
-              <strong> {c().challenge_number} 番目</strong>の単語を
-              読み上げてもらってください:
+              {t("oobv.instruction", { number: c().challenge_number })}
             </div>
             <div style={{
               display: "flex", gap: "6px", "flex-wrap": "wrap",
@@ -154,8 +171,8 @@ export function OobvCeremony(props: {
                 value={word()}
                 onInput={(e) => setWord(e.currentTarget.value)}
                 onKeyDown={(e) => { if (e.key === "Enter") void verify(); }}
-                placeholder="相手が読み上げた単語"
-                aria-label="相手が読み上げた合い言葉の単語"
+                placeholder={t("oobv.wordPlaceholder")}
+                aria-label={t("oobv.wordAria")}
                 style={{
                   padding: "6px 10px", "border-radius": "6px",
                   border: "1px solid #C3CBD4", "font-size": "12px",
@@ -172,7 +189,7 @@ export function OobvCeremony(props: {
                   cursor: busy() || !word().trim() ? "default" : "pointer",
                 }}
               >
-                照合
+                {t("oobv.verify")}
               </button>
             </div>
           </div>
@@ -181,7 +198,7 @@ export function OobvCeremony(props: {
 
       <Show when={result()}>
         {(st) => {
-          const r = resultText(st());
+          const r = resultText(st().state, st().message_i18n_key);
           return (
             <div style={{
               "margin-top": "8px", "font-weight": "600",

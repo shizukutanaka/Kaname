@@ -203,10 +203,11 @@ pub struct ImportedEmail {
     pub oobv_level: String,
     /// 上記の人間可読メッセージ。
     ///
-    /// `OobvRecommendResponse.message_i18n_key` に対応するカタログは
-    /// 存在しない (kaname-i18n は 2026-09 に削除、
-    /// docs/gap-analysis.md D19)。日本語の完成文をここで組み立てる。
+    /// 後方互換のため残す日本語の完成文。新規 UI は次のキーを使う。
     pub oobv_message: String,
+    /// `oobv_message` に対応するロケール非依存キー。
+    /// 文言カタログはフロントエンド (src/i18n/locales) が持つ。
+    pub oobv_message_key: String,
     /// Deepfake (音声/動画添付 + 金融文脈) の警告判定。
     ///
     /// 添付一覧と本文はここで既に手元にあるため、解析経路で直接評価する
@@ -12019,6 +12020,12 @@ pub async fn analyze_raw_email(bytes: &[u8]) -> Result<ImportedEmail, String> {
                     .to_string()
             }
         },
+        oobv_message_key: match oobv_level {
+            kaname_oobv::RecommendationLevel::None => "oobv.recommend.none",
+            kaname_oobv::RecommendationLevel::Optional => "oobv.recommend.optional",
+            kaname_oobv::RecommendationLevel::Strong => "oobv.recommend.strong",
+        }
+        .to_string(),
         deepfake_advisory,
         mls_events,
         mls_plaintexts,
@@ -13057,6 +13064,7 @@ mod tests {
             "金融/緊急性の無い本文で OOBV を推奨してはいけない"
         );
         assert!(r.oobv_message.is_empty());
+        assert_eq!(r.oobv_message_key, "oobv.recommend.none");
         assert_eq!(
             r.deepfake_advisory.severity,
             kaname_render::deepfake_advisory::AdvisorySeverity::None
@@ -13267,6 +13275,7 @@ mod tests {
             r.oobv_message.contains("電話"),
             "推奨理由が人間可読でなければならない"
         );
+        assert_eq!(r.oobv_message_key, "oobv.recommend.strong");
         Ok(())
     }
 
