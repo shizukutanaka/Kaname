@@ -1497,11 +1497,19 @@ fn utf8_floor(s: &str, mut i: usize) -> usize {
 }
 
 fn find_first_match_pos(text: &str, cond: &Condition) -> Option<usize> {
+    find_first_match_pos_depth(text, cond, 0)
+}
+
+fn find_first_match_pos_depth(text: &str, cond: &Condition, depth: u32) -> Option<usize> {
+    const MAX_DEPTH: u32 = 64;
+    if depth > MAX_DEPTH {
+        return None;
+    }
     match cond {
-        Condition::And { children } | Condition::Or { children } => {
-            children.iter().find_map(|c| find_first_match_pos(text, c))
-        }
-        Condition::Not { child } => find_first_match_pos(text, child),
+        Condition::And { children } | Condition::Or { children } => children
+            .iter()
+            .find_map(|c| find_first_match_pos_depth(text, c, depth + 1)),
+        Condition::Not { child } => find_first_match_pos_depth(text, child, depth + 1),
         Condition::Matches(pred) => match pred {
             Predicate::Keyword { words, .. } => {
                 let lower = text.to_lowercase();
@@ -2632,6 +2640,71 @@ mod tests {
     #[test]
     fn normal_ascii_ip_still_detected() {
         assert!(detect_ip_address("IP: 192.168.1.1"));
+    }
+
+    fn deep_not_chain(depth: usize, leaf: Condition) -> Condition {
+        let mut cond = leaf;
+        for _ in 0..depth {
+            cond = Condition::negate(cond);
+        }
+        cond
+    }
+
+    fn deep_not_or_needle_condition() -> Condition {
+        let deep = deep_not_chain(
+            100_000,
+            Condition::matches(Predicate::Keyword {
+                words: vec!["unrelated".to_string()],
+                min_count: 1,
+            }),
+        );
+        let matching_leaf = Condition::matches(Predicate::Keyword {
+            words: vec!["needle".to_string()],
+            min_count: 1,
+        });
+        Condition::any(vec![deep, matching_leaf])
+    }
+
+    fn deep_excerpt_body() -> String {
+        format!("{}needle{}", "a".repeat(100), "b".repeat(100))
+    }
+
+    #[test]
+    fn evaluate_with_deep_not_chain_does_not_overflow() {
+        let engine = DlpEngine::new(
+            vec![Rule {
+                id: "deep-condition".into(),
+                name: "deep condition regression".into(),
+                enabled: true,
+                direction: Direction::Both,
+                condition: deep_not_or_needle_condition(),
+                action: Action::Warn,
+                priority: 0,
+            }],
+            PatternLibrary::default(),
+        );
+        let body = deep_excerpt_body();
+        let to = vec!["recipient@example.com".to_string()];
+        let result = engine.evaluate(&ctx(&body, "me@corp.com", &to), Direction::Outbound);
+
+        let Some(finding) = result
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "deep-condition")
+        else {
+            panic!("deep condition rule should produce a finding");
+        };
+        assert!(finding.excerpt.contains("needle"));
+        std::mem::forget(engine);
+    }
+
+    #[test]
+    fn excerpt_match_with_deep_not_chain_does_not_overflow() {
+        let cond = deep_not_or_needle_condition();
+        let body = deep_excerpt_body();
+        let excerpt = excerpt_match(&body, &cond);
+        assert!(excerpt.contains("needle"));
+        std::mem::forget(cond);
     }
 
     #[test]
