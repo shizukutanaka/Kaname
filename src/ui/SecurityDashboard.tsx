@@ -10,6 +10,7 @@
 
 import { createSignal, createEffect, For, Show } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
+import { t } from "../i18n";
 
 // ============================================================================
 // 型定義
@@ -54,9 +55,9 @@ interface ActionItem {
 
 const AiAccessLog = (props: { entries: AiAccessEntry[] }) => {
   const decisionLabel = (entry: AiAccessEntry) => {
-    if ("Block" in entry.decision) return { text: "ブロック", color: "#FF6B70" };
-    if ("AllowWithWarning" in entry.decision) return { text: "警告許可", color: "#F5A623" };
-    return { text: "許可", color: "#00B368" };
+    if ("Block" in entry.decision) return { text: t("security.aiLog.block"), color: "#FF6B70" };
+    if ("AllowWithWarning" in entry.decision) return { text: t("security.aiLog.warn"), color: "#F5A623" };
+    return { text: t("security.aiLog.allow"), color: "#00B368" };
   };
 
   const formatTime = (ts: number) => {
@@ -79,14 +80,14 @@ const AiAccessLog = (props: { entries: AiAccessEntry[] }) => {
         gap: "8px",
       }}>
         <span style={{ "font-size": "13px", "font-weight": "600" }}>
-          AI アクセス監査ログ
+          {t("security.aiLog.title")}
         </span>
         <span style={{
           "font-size": "10px", color: "#8B96A5",
           padding: "1px 6px", background: "#1A2129",
           "border-radius": "3px",
         }}>
-          取得コマンドは未実装
+          {t("security.aiLog.notImplementedBadge")}
         </span>
       </div>
 
@@ -94,7 +95,7 @@ const AiAccessLog = (props: { entries: AiAccessEntry[] }) => {
         when={props.entries.length > 0}
         fallback={
           <div style={{ padding: "16px", "text-align": "center", color: "#8B96A5", "font-size": "12px" }}>
-            AI アクセス単位の監査は製品経路に接続されておらず、取得コマンドも未実装です
+            {t("security.aiLog.empty")}
           </div>
         }
       >
@@ -147,8 +148,8 @@ const AiAccessLog = (props: { entries: AiAccessEntry[] }) => {
         display: "flex",
         gap: "16px",
       }}>
-        <span style={{ color: "#F5A623" }}>● AI アクセス単位の監査は製品経路に未接続です</span>
-        <span style={{ color: "#8B96A5" }}>● アプリ操作の監査は下の「監査証跡」を参照してください</span>
+        <span style={{ color: "#F5A623" }}>{t("security.aiLog.footerDisconnected")}</span>
+        <span style={{ color: "#8B96A5" }}>{t("security.aiLog.footerAuditRef")}</span>
       </div>
     </div>
   );
@@ -170,17 +171,20 @@ interface AuditLogView {
   chain_valid: boolean;
 }
 
-const EVENT_LABEL: Record<string, string> = {
-  STORE_OPEN:          "履歴 DB オープン",
-  MAIL_CONNECT:        "メールサーバ接続",
-  MAIL_DISCONNECT:     "メールサーバ切断",
-  SENDER_VERIFIED:     "送信者を検証済みに変更",
-  ATTACHMENT_DOWNLOAD: "添付ダウンロード",
-  MAIL_SEND:           "外部宛メール送信",
-  DLP_BLOCK:           "DLP が送信をブロック",
-  MAIL_IMPORT:         ".eml 取り込み",
-  FOLDER_SCAN:         "フォルダ一括解析",
-  OOBV_VERIFY:         "帯域外検証の結果",
+const eventLabel = (eventType: string): string => {
+  switch (eventType) {
+    case "STORE_OPEN":          return t("security.audit.event.storeOpen");
+    case "MAIL_CONNECT":        return t("security.audit.event.mailConnect");
+    case "MAIL_DISCONNECT":     return t("security.audit.event.mailDisconnect");
+    case "SENDER_VERIFIED":     return t("security.audit.event.senderVerified");
+    case "ATTACHMENT_DOWNLOAD": return t("security.audit.event.attachmentDownload");
+    case "MAIL_SEND":           return t("security.audit.event.mailSend");
+    case "DLP_BLOCK":           return t("security.audit.event.dlpBlock");
+    case "MAIL_IMPORT":         return t("security.audit.event.mailImport");
+    case "FOLDER_SCAN":         return t("security.audit.event.folderScan");
+    case "OOBV_VERIFY":         return t("security.audit.event.oobvVerify");
+    default:                    return eventType;
+  }
 };
 
 const AuditTrail = (props: { view: AuditLogView | null }) => {
@@ -194,7 +198,7 @@ const AuditTrail = (props: { view: AuditLogView | null }) => {
         padding: "12px 16px 10px", "border-bottom": "1px solid #1F2833",
         display: "flex", "align-items": "center", gap: "8px",
       }}>
-        <span style={{ "font-size": "13px", "font-weight": "600" }}>監査証跡</span>
+        <span style={{ "font-size": "13px", "font-weight": "600" }}>{t("security.audit.title")}</span>
         <Show when={props.view}>
           {(v) => (
             <span style={{
@@ -202,7 +206,7 @@ const AuditTrail = (props: { view: AuditLogView | null }) => {
               color: v().chain_valid ? "#00B368" : "#FF6B70",
               padding: "1px 6px", background: "#1A2129", "border-radius": "3px",
             }}>
-              {v().chain_valid ? "ハッシュチェーン正常" : "⚠ チェーン破損 (改ざんの可能性)"}
+              {v().chain_valid ? t("security.audit.chainValid") : t("security.audit.chainBroken")}
             </span>
           )}
         </Show>
@@ -211,7 +215,7 @@ const AuditTrail = (props: { view: AuditLogView | null }) => {
         when={(props.view?.entries.length ?? 0) > 0}
         fallback={
           <div style={{ padding: "16px", "text-align": "center", color: "#8B96A5", "font-size": "12px" }}>
-            監査イベントの記録なし
+            {t("security.audit.empty")}
           </div>
         }
       >
@@ -224,7 +228,7 @@ const AuditTrail = (props: { view: AuditLogView | null }) => {
                 "font-size": "11px", "align-items": "baseline", gap: "8px",
               }}>
                 <span style={{ color: "#D0D5DD" }}>
-                  {EVENT_LABEL[e.event_type] ?? e.event_type}
+                  {eventLabel(e.event_type)}
                 </span>
                 <span style={{ color: "#8B96A5", "font-size": "10px", "flex-shrink": "0" }}>
                   {formatTime(e.created_at)}
@@ -308,7 +312,7 @@ const ContactCard = (props: { contact: ContactIntelligence }) => {
           display: "flex", "justify-content": "space-between",
           "font-size": "10px", color: "#8B96A5", "margin-bottom": "3px",
         }}>
-          <span>関係強度</span>
+          <span>{t("security.contact.relationshipStrength")}</span>
           <span style={{ color: "#F5F7FA" }}>{strengthPercent}%</span>
         </div>
         <div style={{
@@ -327,22 +331,22 @@ const ContactCard = (props: { contact: ContactIntelligence }) => {
         gap: "6px", "font-size": "11px",
       }}>
         <div style={{ color: "#8B96A5" }}>
-          通信数: <span style={{ color: "#F5F7FA" }}>{c.total_messages}</span>
+          {t("security.contact.messages")} <span style={{ color: "#F5F7FA" }}>{c.total_messages}</span>
         </div>
         <div style={{ color: "#8B96A5" }}>
-          直近30日: <span style={{ color: "#F5F7FA" }}>{c.recent_30d}</span>
+          {t("security.contact.recent30d")} <span style={{ color: "#F5F7FA" }}>{c.recent_30d}</span>
         </div>
         <Show when={c.avg_response_min !== null}>
           <div style={{ color: "#8B96A5" }}>
-            平均応答: <span style={{ color: "#F5F7FA" }}>
+            {t("security.contact.avgResponse")} <span style={{ color: "#F5F7FA" }}>
               {c.avg_response_min! < 60
-                ? `${c.avg_response_min}分`
-                : `${Math.round(c.avg_response_min! / 60)}時間`}
+                ? t("security.contact.minutes", { count: c.avg_response_min! })
+                : t("security.contact.hours", { count: Math.round(c.avg_response_min! / 60) })}
             </span>
           </div>
         </Show>
         <div style={{ color: "#8B96A5" }}>
-          分類: <span style={{ color: "#8B96A5" }}>{c.category}</span>
+          {t("security.contact.category")} <span style={{ color: "#8B96A5" }}>{c.category}</span>
         </div>
       </div>
     </div>
@@ -376,7 +380,7 @@ const ActionItemsList = (props: {
         when={props.items.length > 0}
         fallback={
           <div style={{ "font-size": "12px", color: "#8B96A5", padding: "8px 0" }}>
-            アクションアイテムなし
+            {t("security.actions.none")}
           </div>
         }
       >
@@ -398,7 +402,7 @@ const ActionItemsList = (props: {
                 </div>
                 <Show when={item.due_date}>
                   <div style={{ "font-size": "11px", color: priorityColor(item.priority), "margin-top": "2px" }}>
-                    期限: {item.due_date}
+                    {t("security.actions.due", { date: item.due_date ?? "" })}
                   </div>
                 </Show>
               </div>
@@ -410,7 +414,7 @@ const ActionItemsList = (props: {
                   color: "#8B96A5", cursor: "pointer",
                 }}
               >
-                完了
+                {t("security.actions.done")}
               </button>
             </div>
           )}
@@ -533,12 +537,12 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
           "font-size": "13px", "font-weight": "600", "margin-bottom": "10px",
           display: "flex", "align-items": "center", gap: "8px",
         }}>
-          ⚡ アクションアイテム
+          {t("security.actions.title")}
           <span style={{
             background: "#00C4CC20", color: "#00C4CC",
             "font-size": "10px", padding: "1px 6px", "border-radius": "3px",
           }}>
-            {actions().filter((_, i) => !doneItems().has(i)).length} 件
+            {t("security.actions.count", { count: actions().filter((_, i) => !doneItems().has(i)).length })}
           </span>
         </div>
         <ActionItemsList
@@ -556,28 +560,28 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
         <div style={{
           "font-size": "13px", "font-weight": "600", "margin-bottom": "8px",
         }}>
-          🤖 ローカル AI モデル
+          {t("security.aiModel.title")}
         </div>
         <Show when={aiModel()} fallback={
           <div style={{ "font-size": "11px", color: "#8B96A5" }}>
-            モデル状態を取得できませんでした
+            {t("security.aiModel.statusUnavailable")}
           </div>
         }>
           {(m) => (
             <div>
               <div style={{ "font-size": "11px", color: "#8B96A5", "margin-bottom": "8px" }}>
                 {m().state === "loaded"
-                  ? "Phi-4-mini ロード済み — BEC 意味解析が有効です"
+                  ? t("security.aiModel.loaded")
                   : m().state === "ready"
-                    ? "モデル配置済み — ロードすると BEC 意味解析が有効になります"
-                    : `モデル未取得 (約 ${(Number(m().expected_size_bytes ?? 0) / 1e9).toFixed(1)}GB) — 未取得の間は BEC は決定論的シグナルのみで判定します`}
+                    ? t("security.aiModel.ready")
+                    : t("security.aiModel.missing", { size: (Number(m().expected_size_bytes ?? 0) / 1e9).toFixed(1) })}
               </div>
               {/* D121 解消: 推論は kaname-llm-runner ワーカープロセスで
                   実行 (sandbox-exec / seccomp 経由)。不信本文はホスト
                   プロセスの llama.cpp に入らない */}
               <Show when={m().state === "loaded"}>
                 <div style={{ "font-size": "10px", color: "#6B7A94", "margin-bottom": "8px", "font-family": "monospace" }}>
-                  推論は隔離ワーカープロセスで実行されます (不信本文はホストプロセスに入りません)
+                  {t("security.aiModel.workerNote")}
                 </div>
               </Show>
               <div style={{ display: "flex", gap: "8px" }}>
@@ -585,7 +589,7 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
                   {/* HF リポジトリはゲート済みのため、配布元が発行する
                       公式 SHA-256 を管理者が入力する運用 */}
                   <input
-                    placeholder="モデルの公式 SHA-256 (64桁)"
+                    placeholder={t("security.aiModel.hashPlaceholder")}
                     value={aiHash()}
                     onInput={(e) => setAiHash(e.currentTarget.value)}
                     style={{
@@ -603,7 +607,7 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
                       try {
                         await invoke("ai_model_download", { expectedSha256: aiHash().trim() });
                         await invoke("ai_llm_start");
-                        setAiMsg({ ok: true, text: "モデルをダウンロードしてロードしました" });
+                        setAiMsg({ ok: true, text: t("security.aiModel.downloadedSuccess") });
                       } catch (e) {
                         setAiMsg({ ok: false, text: String(e) });
                       }
@@ -617,7 +621,7 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
                       cursor: aiBusy() || aiHash().trim().length !== 64 ? "default" : "pointer",
                     }}
                   >
-                    {aiBusy() ? "ダウンロード中…" : "モデルをダウンロード"}
+                    {aiBusy() ? t("security.aiModel.downloading") : t("security.aiModel.download")}
                   </button>
                 </Show>
                 <Show when={m().state === "ready"}>
@@ -628,7 +632,7 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
                       setAiMsg(null);
                       try {
                         await invoke("ai_llm_start");
-                        setAiMsg({ ok: true, text: "モデルをロードしました" });
+                        setAiMsg({ ok: true, text: t("security.aiModel.loadSuccess") });
                       } catch (e) {
                         setAiMsg({ ok: false, text: String(e) });
                       }
@@ -641,7 +645,7 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
                       "font-size": "11px", cursor: aiBusy() ? "default" : "pointer",
                     }}
                   >
-                    {aiBusy() ? "ロード中…" : "モデルをロード"}
+                    {aiBusy() ? t("security.aiModel.loading") : t("security.aiModel.load")}
                   </button>
                 </Show>
               </div>
@@ -666,24 +670,24 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
         <div style={{
           "font-size": "13px", "font-weight": "600", "margin-bottom": "8px",
         }}>
-          🔐 MLS E2E 暗号化
+          {t("security.mls.title")}
         </div>
         <Show when={mls()} fallback={
           <div style={{ "font-size": "11px", color: "#8B96A5" }}>
-            MLS の状態を取得できませんでした
+            {t("security.mls.statusUnavailable")}
           </div>
         }>
           {(s) => (
             <div>
               <div style={{ "font-size": "11px", color: "#8B96A5", "margin-bottom": "8px" }}>
                 {s().initialized
-                  ? `${s().email ?? ""} として有効 — 会話 ${s().conversations} 件。受信メール内の MLS エンベロープは開封時に自動で処理されます (X-Wing / ML-KEM-768 ハイブリッド)`
-                  : "未初期化 — 自分のメールアドレスを入力して有効化してください (状態は mls.db に暗号化保存されます)"}
+                  ? t("security.mls.statusInitialized", { email: s().email ?? "", count: s().conversations })
+                  : t("security.mls.statusUninitialized")}
               </div>
               <Show when={!s().initialized}>
                 <div style={{ display: "flex", gap: "8px" }}>
                   <input
-                    placeholder="あなたのメールアドレス"
+                    placeholder={t("security.mls.emailPlaceholder")}
                     value={mlsEmail()}
                     onInput={(e) => setMlsEmail(e.currentTarget.value)}
                     style={{
@@ -700,7 +704,7 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
                       setMlsMsg(null);
                       try {
                         setMls(await invoke<MlsStatus>("mls_init", { email: mlsEmail().trim() }));
-                        setMlsMsg({ ok: true, text: "MLS を初期化しました" });
+                        setMlsMsg({ ok: true, text: t("security.mls.initSuccess") });
                       } catch (e) {
                         setMlsMsg({ ok: false, text: String(e) });
                       }
@@ -714,7 +718,7 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
                       cursor: mlsBusy() || !mlsEmail().includes("@") ? "default" : "pointer",
                     }}
                   >
-                    {mlsBusy() ? "初期化中…" : "有効化"}
+                    {mlsBusy() ? t("security.mls.initializing") : t("security.mls.enable")}
                   </button>
                 </div>
               </Show>
@@ -740,7 +744,7 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
                       "font-size": "11px", cursor: mlsBusy() ? "default" : "pointer",
                     }}
                   >
-                    この端末の KeyPackage を表示
+                    {t("security.mls.showKeyPackage")}
                   </button>
                   <Show when={mlsKp() !== ""}>
                     <button
@@ -751,7 +755,7 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
                         padding: "4px 10px", "font-size": "11px", cursor: "pointer",
                       }}
                     >
-                      コピー
+                      {t("security.mls.copy")}
                     </button>
                   </Show>
                 </div>
@@ -769,13 +773,12 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
                     安全番号を別経路で照合するのが信頼確立の手順。 */}
                 <div style={{ "margin-top": "10px", "border-top": "1px solid #1F2833", "padding-top": "8px" }}>
                   <div style={{ "font-size": "10px", color: "#6B7A94", "margin-bottom": "6px" }}>
-                    相手のメールアドレスを指定して KeyPackage を送信・または受信済み KP で会話を開始します。
-                    開始後は新規作成画面で「MLS で暗号化」が使えます
+                    {t("security.mls.peerHelp")}
                   </div>
                   <div style={{ display: "flex", gap: "6px", "align-items": "center", "flex-wrap": "wrap" }}>
                     <input
                       type="email"
-                      placeholder="相手のメールアドレス"
+                      placeholder={t("security.mls.peerPlaceholder")}
                       value={mlsPeer()}
                       onInput={e => setMlsPeer(e.currentTarget.value)}
                       style={{
@@ -804,7 +807,7 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
                         cursor: mlsBusy() || !mlsPeer().includes("@") ? "default" : "pointer",
                       }}
                     >
-                      KeyPackage を送信
+                      {t("security.mls.sendKeyPackage")}
                     </button>
                     <button
                       disabled={mlsBusy() || !mlsPeer().includes("@")}
@@ -827,7 +830,7 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
                         cursor: mlsBusy() || !mlsPeer().includes("@") ? "default" : "pointer",
                       }}
                     >
-                      受信した KP で会話を開始
+                      {t("security.mls.startConversation")}
                     </button>
                   </div>
                   {/* 成立済み会話: 安全番号の照合は別経路 (電話等) で実施 */}
@@ -851,7 +854,7 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
                                   "font-size": "10px", padding: "1px 6px",
                                   "border-radius": "3px", "margin-left": "4px",
                                 }}>
-                                  ⚠ 番号が照合時と異なります
+                                  {t("security.mls.numberChanged")}
                                 </span>
                               </Show>
                               <Show when={!p.safety_changed && p.verified}>
@@ -860,7 +863,7 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
                                   "font-size": "10px", padding: "1px 6px",
                                   "border-radius": "3px", "margin-left": "4px",
                                 }}>
-                                  ✓ 照合済み
+                                  {t("security.mls.verified")}
                                 </span>
                               </Show>
                               <Show when={!p.safety_changed && !p.verified}>
@@ -869,13 +872,13 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
                                   "font-size": "10px", padding: "1px 6px",
                                   "border-radius": "3px", "margin-left": "4px",
                                 }}>
-                                  未検証
+                                  {t("security.mls.unverified")}
                                 </span>
                               </Show>
                             </div>
                             <Show when={p.safety_number}>
                               <div style={{ "font-family": "monospace", color: "#6B7A94", "margin-top": "2px", "word-break": "break-all" }}>
-                                安全番号: {p.safety_number}
+                                {t("security.mls.safetyNumber", { number: p.safety_number ?? "" })}
                               </div>
                               {/* 照合記録 — 押す前に利用者が別経路 (電話・
                                   対面等) で番号を確かめた前提 */}
@@ -901,10 +904,10 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
                                     cursor: mlsBusy() ? "default" : "pointer",
                                   }}
                                 >
-                                  相手と照合しました (記録)
+                                  {t("security.mls.markVerified")}
                                 </button>
                                 <span style={{ "font-size": "9px", color: "#6B7A94" }}>
-                                  電話・対面等の別経路で番号が一致することを確認してから押してください
+                                  {t("security.mls.verifyHelp")}
                                 </span>
                               </div>
                             </Show>
@@ -934,7 +937,7 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
           "font-size": "13px", "font-weight": "600",
           "margin-bottom": "10px", color: "#8B96A5",
         }}>
-          👥 コンタクト
+          {t("security.contacts.title")}
         </div>
         <div style={{ display: "flex", "flex-direction": "column", gap: "10px" }}>
           <For each={contacts()}>
@@ -949,7 +952,7 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
         "border-radius": "8px", padding: "14px",
       }}>
         <div style={{ "font-size": "11px", "font-weight": "600", "margin-bottom": "8px", color: "#00C4CC" }}>
-          Kaname の独自機能 (競合が持たない)
+          {t("security.unique.title")}
         </div>
         {/* 2026-09 修正: 以前は5項目すべてに "✓" を付け、ローカル AI 推論
             (D2: 未実装) と MLS+PQC 暗号化 (D1: XOR モック) まで実装済みと
@@ -957,11 +960,11 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
             competitive-analysis.md (D40) と同じ欠陥が出荷 UI 自体にも
             あった。実装状況どおりに ✓/⚠ を分ける (docs/gap-analysis.md D41) */}
         {([
-          ["✓", "BEC/なりすまし検出",       "kaname-bec の実データ判定 (精度の数値は本環境で未検証、docs/gap-analysis.md D36 参照)。「AI生成か」の判定は LLM 未配線のため非対応 (D2/D92)"],
-          ["✓", "DLPラベル強制 AI 制御", "Microsoft Copilot CVE 対策、実データで稼働"],
-          ["✓", "監査証跡",           "append-only + ハッシュチェーン — 上の「監査証跡」セクションで実データを閲覧可能"],
-          ["⚠", "ローカル AI 推論",     "実装済み (D2 Phase 1-5) — モデルダウンロード・ロード後に BEC 意味解析が有効化。未ロード時は決定論的シグナルのみ"],
-          ["⚠", "MLS + PQC 暗号化",    "実装済み (D1 Phase 1–5) — openmls + X-Wing (ML-KEM-768) ハイブリッド、SQLCipher 永続化、KP の添付往復・暗号送信・受信エンベロープ自動処理・安全番号照合記録まで配線済み"],
+          ["✓", t("security.unique.becName"), t("security.unique.becDesc")],
+          ["✓", t("security.unique.dlpName"), t("security.unique.dlpDesc")],
+          ["✓", t("security.unique.auditName"), t("security.unique.auditDesc")],
+          ["⚠", t("security.unique.aiName"), t("security.unique.aiDesc")],
+          ["⚠", t("security.unique.mlsName"), t("security.unique.mlsDesc")],
         ] as [string, string, string][]).map(([icon, name, desc]) => (
           <div style={{
             display: "flex", gap: "8px", padding: "4px 0",

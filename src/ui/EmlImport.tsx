@@ -14,6 +14,7 @@
 import { createSignal, For, Show } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import { OobvCeremony } from "./OobvCeremony";
+import { t } from "../i18n";
 
 interface BodyDto {
   srcdoc: string;
@@ -119,7 +120,7 @@ export function EmlImport() {
   const scanFolder = async () => {
     const p = path().trim();
     if (!p) {
-      setError("フォルダのパスを入力してください。");
+      setError(t("eml.folderPathRequired"));
       return;
     }
     setLoading(true);
@@ -139,7 +140,7 @@ export function EmlImport() {
   const analyze = async () => {
     const p = path().trim();
     if (!p) {
-      setError("ファイルパスを入力してください。");
+      setError(t("eml.filePathRequired"));
       return;
     }
     setLoading(true);
@@ -159,12 +160,10 @@ export function EmlImport() {
   return (
     <div style={{ padding: "24px", "max-width": "900px", margin: "0 auto" }}>
       <h2 style={{ "font-size": "20px", "font-weight": "600", "margin-bottom": "6px" }}>
-        メールファイルを解析
+        {t("eml.title")}
       </h2>
       <p style={{ color: "#8B96A5", "font-size": "13px", "margin-bottom": "16px", "line-height": "1.7" }}>
-        ローカルの <code>.eml</code> ファイルを Kaname の解析パイプライン
-        (MIME 解析 → 送信ドメイン認証の評価 → BEC 判定 → サニタイズ →
-        本文のリスク検出) に通します。サーバ接続もアカウント設定も不要です。
+        {t("eml.introPre")} <code>.eml</code> {t("eml.introPost")}
       </p>
 
       <div style={{ display: "flex", gap: "8px", "margin-bottom": "16px" }}>
@@ -196,12 +195,12 @@ export function EmlImport() {
             cursor: loading() ? "default" : "pointer",
           }}
         >
-          {loading() ? "解析中..." : "1通を解析"}
+          {loading() ? t("eml.analyzing") : t("eml.analyzeOne")}
         </button>
         <button
           onClick={() => void scanFolder()}
           disabled={loading()}
-          title="フォルダ内の .eml をまとめて解析し、キャンペーン検出も行います"
+          title={t("eml.scanFolderTitle")}
           style={{
             padding: "10px 18px",
             "border-radius": "8px",
@@ -213,7 +212,7 @@ export function EmlImport() {
             cursor: loading() ? "default" : "pointer",
           }}
         >
-          フォルダを一括解析
+          {t("eml.scanFolder")}
         </button>
       </div>
 
@@ -231,7 +230,7 @@ export function EmlImport() {
         {(f) => (
           <div style={{ "margin-bottom": "20px" }}>
             <div style={{ "font-size": "15px", "font-weight": "600", "margin-bottom": "8px" }}>
-              {f().analyzed} 件を解析しました
+              {t("eml.analyzedCount", { count: f().analyzed })}
             </div>
 
             {/* 判定の内訳 */}
@@ -259,12 +258,12 @@ export function EmlImport() {
                 "line-height": "1.6", "margin-bottom": "12px",
               }}>
                 <div style={{ "font-weight": "600", "margin-bottom": "4px" }}>
-                  複数メールにまたがるキャンペーンを検出しました
+                  {t("eml.campaignDetected")}
                 </div>
                 <For each={f().campaigns}>
                   {(c) => (
                     <div>
-                      ・共通パターン: {c.shared_infrastructure}（{c.email_count} 通 / 脅威スコア {c.threat_score.toFixed(2)}）
+                      {t("eml.campaignPattern", { pattern: c.shared_infrastructure, count: c.email_count, score: c.threat_score.toFixed(2) })}
                     </div>
                   )}
                 </For>
@@ -288,7 +287,7 @@ export function EmlImport() {
                         "font-size": "11px", "font-weight": "700", "white-space": "nowrap",
                       }}>{e.verdict}</span>
                       <span style={{ flex: "1", overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" }}>
-                        {e.subject || "(件名なし)"}
+                        {e.subject || t("inbox.noSubject")}
                       </span>
                       <Show when={e.attachment_risk_count > 0}>
                         <span style={{
@@ -296,7 +295,7 @@ export function EmlImport() {
                           background: "#FDECEA", color: "#8B1A10",
                           border: "1px solid #E5A29B",
                           "font-size": "11px", "font-weight": "700", "white-space": "nowrap",
-                        }}>添付 {e.attachment_risk_count} 件</span>
+                        }}>{t("eml.attachmentCount", { count: e.attachment_risk_count })}</span>
                       </Show>
                       <Show when={e.dlp_count > 0}>
                         <span style={{
@@ -304,7 +303,7 @@ export function EmlImport() {
                           background: "#EAF1FB", color: "#123B75",
                           border: "1px solid #9DBDEA",
                           "font-size": "11px", "font-weight": "700", "white-space": "nowrap",
-                        }}>機微 {e.dlp_count} 件</span>
+                        }}>{t("eml.dlpCount", { count: e.dlp_count })}</span>
                       </Show>
                       <span style={{ color: "#8B96A5", "white-space": "nowrap" }}>{e.from}</span>
                     </div>
@@ -316,7 +315,7 @@ export function EmlImport() {
             {/* 失敗したファイルも隠さず表示する */}
             <Show when={f().failed.length > 0}>
               <div style={{ "margin-top": "10px", "font-size": "12px", color: "#8B1A10" }}>
-                <div style={{ "font-weight": "600" }}>解析できなかったファイル:</div>
+                <div style={{ "font-weight": "600" }}>{t("eml.failedFiles")}</div>
                 <For each={f().failed}>{([file, why]) => <div>・{file}: {why}</div>}</For>
               </div>
             </Show>
@@ -336,10 +335,10 @@ export function EmlImport() {
                 "margin-bottom": "16px",
               }}>
                 <div style={{ "font-size": "16px", "font-weight": "700", "margin-bottom": "4px" }}>
-                  BEC 判定: {r().bec_verdict}（スコア {r().bec_score.toFixed(2)}）
+                  {t("eml.becVerdict", { verdict: r().bec_verdict, score: r().bec_score.toFixed(2) })}
                 </div>
                 <Show when={r().bec_signals.length > 0} fallback={
-                  <div style={{ "font-size": "13px" }}>危険な兆候は検出されませんでした。</div>
+                  <div style={{ "font-size": "13px" }}>{t("eml.noDangerSigns")}</div>
                 }>
                   <div style={{ "font-size": "13px", "line-height": "1.7" }}>
                     <For each={r().bec_signals}>{(sig) => <div>・{sig}</div>}</For>
@@ -352,14 +351,14 @@ export function EmlImport() {
                 display: "grid", "grid-template-columns": "120px 1fr",
                 gap: "6px 12px", "font-size": "13px", "margin-bottom": "16px",
               }}>
-                <dt style={{ color: "#8B96A5" }}>差出人</dt>
-                <dd style={{ margin: "0" }}>{r().from || "(不明)"}</dd>
-                <dt style={{ color: "#8B96A5" }}>件名</dt>
-                <dd style={{ margin: "0" }}>{r().subject || "(件名なし)"}</dd>
-                <dt style={{ color: "#8B96A5" }}>送信ドメイン認証</dt>
+                <dt style={{ color: "#8B96A5" }}>{t("eml.sender")}</dt>
+                <dd style={{ margin: "0" }}>{r().from || t("eml.unknown")}</dd>
+                <dt style={{ color: "#8B96A5" }}>{t("eml.subject")}</dt>
+                <dd style={{ margin: "0" }}>{r().subject || t("inbox.noSubject")}</dd>
+                <dt style={{ color: "#8B96A5" }}>{t("eml.auth")}</dt>
                 <dd style={{ margin: "0" }}>{r().auth}</dd>
                 <Show when={r().attachments.length > 0}>
-                  <dt style={{ color: "#8B96A5" }}>添付</dt>
+                  <dt style={{ color: "#8B96A5" }}>{t("eml.attachments")}</dt>
                   <dd style={{ margin: "0" }}>
                     <For each={r().attachments}>
                       {(a) => (
@@ -370,7 +369,7 @@ export function EmlImport() {
                             color: a.is_dangerous ? "#8B1A10" : "#1E5B2A",
                             border: `1px solid ${a.is_dangerous ? "#E5A29B" : "#9CC9A6"}`,
                             "font-size": "11px", "font-weight": "700", "margin-right": "6px",
-                          }}>{a.is_dangerous ? "危険" : "問題なし"}</span>
+                          }}>{a.is_dangerous ? t("eml.attachmentDanger") : t("eml.attachmentSafe")}</span>
                           {a.filename}
                           <span style={{ color: "#8B96A5" }}> ({a.declared_mime})</span>
                           <For each={a.risks}>
@@ -410,12 +409,12 @@ export function EmlImport() {
                       "line-height": "1.6", "margin-bottom": "12px",
                       "font-weight": strong ? 600 : 400,
                     }}>
-                      🎭 音声/動画添付 ({adv.affected_attachments.map(a => a.filename).join(", ")})
-                      {adv.has_financial_context && " があり、送金・認証情報に関する本文です"}
+                      {t("detail.deepfakeBase", { filenames: adv.affected_attachments.map(a => a.filename).join(", ") })}
+                      {adv.has_financial_context && t("detail.deepfakeFinancial")}
                       {adv.recommended_action === "OobvBeforePlay" &&
-                        " — 再生前に電話など別経路で本人確認することを強く推奨します"}
+                        t("detail.deepfakeOobv")}
                       {adv.recommended_action === "PlayInSandbox" &&
-                        " — 実行環境の制約により、再生は自己責任で行ってください"}
+                        t("detail.deepfakeSandbox")}
                     </div>
                   );
                 })()}
@@ -430,7 +429,7 @@ export function EmlImport() {
                   "line-height": "1.6", "margin-bottom": "12px",
                 }}>
                   <div style={{ "font-weight": "600", "margin-bottom": "4px" }}>
-                    本文に機微情報が含まれています（転送・返信時は注意）
+                    {t("eml.dlpDetected")}
                   </div>
                   <For each={r().dlp_findings}>{(d) => <div>・{d}</div>}</For>
                 </div>
@@ -445,7 +444,7 @@ export function EmlImport() {
                   "line-height": "1.6", "margin-bottom": "12px",
                 }}>
                   <div style={{ "font-weight": "600", "margin-bottom": "4px" }}>
-                    本文の解析で注意点が見つかりました
+                    {t("detail.renderRisksTitle")}
                   </div>
                   <For each={r().body.render_risks}>{(risk) => <div>・{risk}</div>}</For>
                 </div>
@@ -460,7 +459,7 @@ export function EmlImport() {
                   "line-height": "1.6", "margin-bottom": "12px",
                 }}>
                   <div style={{ "font-weight": "600", "margin-bottom": "4px" }}>
-                    🔐 MLS エンベロープを検出・処理しました
+                    {t("eml.mlsProcessed")}
                   </div>
                   <For each={r().mls_events}>{(e) => <div>・{e}</div>}</For>
                 </div>
@@ -475,7 +474,7 @@ export function EmlImport() {
                     "font-weight": "600", "font-size": "13px", color: "#1E5B2A",
                     "margin-bottom": "4px",
                   }}>
-                    復号された本文 (E2E — サーバでは読めない内容)
+                    {t("detail.decryptedBody")}
                   </div>
                   <For each={r().mls_plaintexts}>
                     {(t) => (
@@ -491,7 +490,7 @@ export function EmlImport() {
 
               {/* サニタイズ済み本文 */}
               <div style={{ "font-size": "13px", color: "#8B96A5", "margin-bottom": "6px" }}>
-                サニタイズ済み本文（サンドボックス内で表示）
+                {t("eml.sanitizedBody")}
               </div>
               <iframe
                 srcdoc={r().body.srcdoc}
@@ -503,7 +502,7 @@ export function EmlImport() {
                   border: "1px solid #C3CBD4", "border-radius": "8px",
                   background: "#fff",
                 }}
-                title="サニタイズ済みメール本文"
+                title={t("eml.sanitizedTitle")}
               />
             </div>
           );
