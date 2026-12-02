@@ -15950,6 +15950,235 @@ pub async fn mls_mark_verified(to: String) -> Result<String, String> {
     ))
 }
 
+// ============================================================================
+// Breeze × Kaname 共通連絡先カード (mi-contact-card v1)
+//
+// カードの生成・検証・保存はすべてローカル処理。ここではネットワーク送信を
+// 行わず、JSON を返す/受け取るだけに留める。
+// ============================================================================
+
+/// 自分の Kaname 連絡先カードの書き出し結果。
+#[derive(Debug, Serialize)]
+pub struct ContactCardExportResponse {
+    /// `mi-contact-card` v1 JSON。
+    pub json: String,
+    /// 自分のメールアドレス。
+    pub email: String,
+    /// 長期 MLS 署名鍵の公開鍵 (base64)。
+    pub identity_pub: String,
+    /// 公開鍵から計算した Kaname 安全番号。
+    pub safety_number: String,
+}
+
+/// 自分の連絡先カードを生成する。
+///
+/// 秘密鍵は開示せず、長期 MLS 署名鍵の公開鍵だけをカードへ入れる。
+pub async fn contact_card_export(
+    name: Option<String>,
+) -> Result<ContactCardExportResponse, String> {
+    let (email, identity_pub) = {
+        let guard = mls_slot().lock().unwrap_or_else(|e| e.into_inner());
+        let client = guard.as_ref().ok_or_else(|| {
+            "MLS が初期化されていません (mls_init を先に呼んでください)".to_string()
+        })?;
+        (
+            client.identity.email.as_str().to_string(),
+            client.identity_public_key_base64(),
+        )
+    };
+    let card = kaname_mls::contact_card::build_kaname_contact_card(
+        &email,
+        &identity_pub,
+        name.as_deref(),
+        None,
+    )
+    .map_err(|e| format!("連絡先カードを生成できません: {e}"))?;
+    let kaname = card
+        .kaname
+        .as_ref()
+        .ok_or_else(|| "連絡先カード生成後の kaname 節がありません".to_string())?;
+    let json = kaname_mls::contact_card::serialize_contact_card(&card)
+        .map_err(|e| format!("連絡先カードを JSON 化できません: {e}"))?;
+    Ok(ContactCardExportResponse {
+        json,
+        email,
+        identity_pub,
+        safety_number: kaname.safety_number.clone(),
+    })
+}
+
+/// 連絡先カード取り込み要求。
+#[derive(Debug, Deserialize)]
+pub struct ContactCardImportRequest {
+    /// カード JSON 文字列。
+    pub card_json: String,
+    /// breeze-only カードを既存連絡先へ紐付けるためのメールアドレス。
+    /// 省略時は kaname 節の email を使う。
+    pub contact_email: Option<String>,
+}
+
+/// 連絡先カード取り込み結果。
+#[derive(Debug, Serialize)]
+pub struct ContactCardImportResponse {
+    /// 紐付けた連絡先のメールアドレス。
+    pub email: String,
+    /// Breeze 身元公開鍵 (breeze 節がある場合)。
+    pub breeze_identity_pub: Option<String>,
+    /// Breeze 安全番号 (breeze 節がある場合)。
+    pub breeze_safety_number: Option<String>,
+    /// 未知項目を保持した再書き出し JSON。
+    pub card_json: String,
+}
+
+/// 連絡先カードを検証し、連絡先へ紐付けて保存する。
+///
+/// 安全番号は `kaname-mls::contact_card` が公開鍵から再計算して照合済みの
+/// ものだけがここへ到達する。breeze-only カードは `contact_email` で
+/// 既存のメール連絡先へ明示的に紐付ける。
+pub async fn contact_card_import(
+    req: ContactCardImportRequest,
+) -> Result<ContactCardImportResponse, String> {
+    let card = kaname_mls::contact_card::parse_contact_card(&req.card_json)
+        .map_err(|e| format!("連絡先カードを読み込めません: {e}"))?;
+    let email = req
+        .contact_email
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .or_else(|| card.kaname.as_ref().map(|k| k.email.clone()))
+        .ok_or_else(|| {
+            "このカードには kaname.email がないため、紐付ける連絡先のメールアドレスが必要です"
+                .to_string()
+        })?;
+    kaname_mls::EmailAddress::parse(email.as_str())
+        .map_err(|e| format!("紐付け先メールアドレスが不正です: {e}"))?;
+    let card_json = kaname_mls::contact_card::serialize_contact_card(&card)
+        .map_err(|e| format!("連絡先カードを再書き出しできません: {e}"))?;
+    let breeze_identity_pub = card.breeze.as_ref().map(|b| b.identity_pub.clone());
+    let breeze_safety_number = card.breeze.as_ref().map(|b| b.safety_number.clone());
+
+    let store = store_slot()
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "履歴データベースが開かれていません".to_string())?;
+    let resolved_account = current_account_id().await;
+    let account_id = if resolved_account.is_empty() {
+        "local".to_string()
+    } else {
+        resolved_account
+    };
+    store
+        .upsert_contact_card(
+            &account_id,
+            &email,
+            card.name.as_deref(),
+            breeze_identity_pub.as_deref(),
+            breeze_safety_number.as_deref(),
+            &card_json,
+        )
+        .await
+        .map_err(|e| format!("連絡先カードを保存できません: {e}"))?;
+    audit_event(
+        Some(&account_id),
+        "CONTACT_CARD_IMPORT",
+        serde_json::json!({
+            "has_breeze": card.breeze.is_some(),
+            "has_kaname": card.kaname.is_some(),
+        }),
+    )
+    .await;
+    Ok(ContactCardImportResponse {
+        email,
+        breeze_identity_pub,
+        breeze_safety_number,
+        card_json,
+    })
+}
+
+/// 連絡先に紐付いたカードの表示用データ。
+#[derive(Debug, Serialize)]
+pub struct ContactCardBindingDto {
+    /// 連絡先のメールアドレス。
+    pub email: String,
+    /// 連絡先の表示名。
+    pub display_name: Option<String>,
+    /// Breeze 身元公開鍵。
+    pub breeze_identity_pub: Option<String>,
+    /// Breeze 安全番号。
+    pub breeze_safety_number: Option<String>,
+    /// 取り込み日時。
+    pub contact_card_updated_at: Option<String>,
+}
+
+/// カードが保存されている連絡先の一覧を返す。
+pub async fn contact_card_list() -> Result<Vec<ContactCardBindingDto>, String> {
+    let store = store_slot()
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "履歴データベースが開かれていません".to_string())?;
+    let resolved_account = current_account_id().await;
+    let account_id = if resolved_account.is_empty() {
+        "local".to_string()
+    } else {
+        resolved_account
+    };
+    let rows = store
+        .list_contact_card_bindings(&account_id)
+        .await
+        .map_err(|e| format!("連絡先カード一覧を読み出せません: {e}"))?;
+    Ok(rows
+        .into_iter()
+        .map(|row| ContactCardBindingDto {
+            email: row.email,
+            display_name: row.display_name,
+            breeze_identity_pub: row.breeze_identity_pub,
+            breeze_safety_number: row.breeze_safety_number,
+            contact_card_updated_at: row.contact_card_updated_at,
+        })
+        .collect())
+}
+
+/// 保存済みカードの再書き出し結果。
+#[derive(Debug, Serialize)]
+pub struct StoredContactCardExportResponse {
+    /// 連絡先のメールアドレス。
+    pub email: String,
+    /// 未知項目を含むカード JSON。
+    pub json: String,
+}
+
+/// 連絡先に保存済みのカードを再書き出しする。
+///
+/// 保存時点で検証済みの JSON をそのまま返すため、未知項目を含めて
+/// 取り込み時の内容が失われない。
+pub async fn contact_card_export_stored(
+    email: String,
+) -> Result<StoredContactCardExportResponse, String> {
+    let store = store_slot()
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "履歴データベースが開かれていません".to_string())?;
+    let resolved_account = current_account_id().await;
+    let account_id = if resolved_account.is_empty() {
+        "local".to_string()
+    } else {
+        resolved_account
+    };
+    let binding = store
+        .contact_card_binding(&account_id, &email)
+        .await
+        .map_err(|e| format!("連絡先カードを読み出せません: {e}"))?
+        .ok_or_else(|| "この連絡先にはカードが保存されていません".to_string())?;
+    let json = binding
+        .contact_card_json
+        .ok_or_else(|| "この連絡先にはカードが保存されていません".to_string())?;
+    Ok(StoredContactCardExportResponse { email, json })
+}
+
 /// この端末の KeyPackage を `application/mls-key-package` 添付として
 /// 相手に送信する (D1 Phase 3 — KP 配送経路、添付ベース)。
 ///

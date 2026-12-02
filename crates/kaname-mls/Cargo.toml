@@ -16,6 +16,8 @@ ciborium   = "0.2"
 thiserror  = { workspace = true }
 tracing    = { workspace = true }
 sha2         = { workspace = true }
+base64       = "0.22"
+chrono       = { workspace = true }
 rand         = { workspace = true }
 # openmls 0.9: RFC 9420 実装。libcrux プロバイダで X-Wing
 # (ML-KEM-768 + X25519 ハイブリッド) ciphersuite を利用可能にするため

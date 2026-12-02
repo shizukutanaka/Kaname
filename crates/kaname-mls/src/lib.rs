@@ -105,6 +105,8 @@ impl Ciphersuite {
 
 pub use mls_types::*;
 
+pub mod contact_card;
+
 // ============================================================================
 // アイデンティティ
 // ============================================================================
@@ -1368,6 +1370,22 @@ impl MlsMailClient {
                 Ok(IncomingResult::Control)
             }
         }
+    }
+
+    /// 長期 MLS 署名鍵の公開鍵を返す。
+    ///
+    /// 連絡先カードの `identity_pub` に入れる公開情報。秘密鍵本体は
+    /// openmls storage から出さない。
+    #[must_use]
+    pub fn identity_public_key(&self) -> Vec<u8> {
+        self.signer.to_public_vec()
+    }
+
+    /// 長期 MLS 署名鍵の公開鍵を base64 で返す。
+    #[must_use]
+    pub fn identity_public_key_base64(&self) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(self.identity_public_key())
     }
 
     /// KeyPackage キャッシュにアクセスする。
