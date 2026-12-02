@@ -14,6 +14,7 @@
 
 import { Component, createSignal, Show, For, onMount } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
+import { t } from "../i18n";
 
 // ── 型定義 ───────────────────────────────────────────────────────────────
 
@@ -49,7 +50,7 @@ export const Onboarding: Component<{ onComplete: () => void }> = (props) => {
       props.onComplete();
     } catch (e) {
       console.warn("[Onboarding] settings_save_onboarding failed");
-      setSkipError(`「後で設定する」の選択を保存できませんでした: ${String(e)}`);
+      setSkipError(t("onboarding.skipSaveErrorPrefix", { message: String(e) }));
     } finally {
       setSkipSaving(false);
     }
@@ -61,16 +62,16 @@ export const Onboarding: Component<{ onComplete: () => void }> = (props) => {
   const Welcome = () => (
     <div class="k-onboard-step k-onboard-welcome">
       <div class="k-icon-large">要</div>
-      <h1>要 Kaname へようこそ</h1>
+      <h1>{t("onboarding.welcomeTitle")}</h1>
       <p class="k-tagline">
-        AI が助けても裏切らない、唯一のメールクライアント
+        {t("onboarding.welcomeTagline")}
       </p>
 
       {/* 30 秒で見せる: 3 つの柱 */}
       <div class="k-pillars">
-        <Pillar emoji="🛡" title="Security" desc="型システムが AI 境界を強制" />
-        <Pillar emoji="⚡" title="Speed" desc="HEY + Superhuman の最高体験" />
-        <Pillar emoji="🔒" title="Privacy" desc="データはデバイスを離れない" />
+        <Pillar emoji="🛡" title={t("onboarding.pillarSecurityTitle")} desc={t("onboarding.pillarSecurityDesc")} />
+        <Pillar emoji="⚡" title={t("onboarding.pillarSpeedTitle")} desc={t("onboarding.pillarSpeedDesc")} />
+        <Pillar emoji="🔒" title={t("onboarding.pillarPrivacyTitle")} desc={t("onboarding.pillarPrivacyDesc")} />
       </div>
 
       <button
@@ -78,7 +79,7 @@ export const Onboarding: Component<{ onComplete: () => void }> = (props) => {
         onClick={() => next("principles")}
         autofocus
       >
-        始める
+        {t("onboarding.start")}
       </button>
 
       <button
@@ -86,7 +87,7 @@ export const Onboarding: Component<{ onComplete: () => void }> = (props) => {
         disabled={skipSaving()}
         onClick={() => void completeSkipped()}
       >
-        {skipSaving() ? "保存中…" : "後で設定する"}
+        {skipSaving() ? t("onboarding.saving") : t("onboarding.later")}
       </button>
       <Show when={skipError()}>
         <p class="k-skip-error" role="alert">{skipError()}</p>
@@ -99,17 +100,15 @@ export const Onboarding: Component<{ onComplete: () => void }> = (props) => {
 
   const Principles = () => (
     <div class="k-onboard-step">
-      <h2>Kaname の約束</h2>
+      <h2>{t("onboarding.principlesTitle")}</h2>
 
       <div class="k-principle">
         <div class="k-principle-icon">🤖</div>
         <div class="k-principle-content">
-          <h3>AI は 1 通だけ読む</h3>
+          <h3>{t("onboarding.aiOneTitle")}</h3>
           <p>
-            AI でメールを要約する時、AI はそのメール
-            <strong>1 通のみ</strong>を読みます。
-            受信箱全体ではありません。
-            これは型システムでコンパイル時に保証されています。
+            {t("onboarding.aiOneBefore")}
+            <strong>{t("onboarding.aiOneOnly")}</strong>{t("onboarding.aiOneAfter")}
           </p>
         </div>
       </div>
@@ -117,11 +116,9 @@ export const Onboarding: Component<{ onComplete: () => void }> = (props) => {
       <div class="k-principle">
         <div class="k-principle-icon">🔍</div>
         <div class="k-principle-content">
-          <h3>BEC 攻撃を防ぐ</h3>
+          <h3>{t("onboarding.becTitle")}</h3>
           <p>
-            ビジネスメール詐欺 (BEC) は世界で年間 510 億ドルの被害。
-            Kaname は 7 つの信号を組み合わせて検出。
-            危険なメールには赤いバナーで警告します。
+            {t("onboarding.becBody")}
           </p>
         </div>
       </div>
@@ -129,21 +126,17 @@ export const Onboarding: Component<{ onComplete: () => void }> = (props) => {
       <div class="k-principle">
         <div class="k-principle-icon">🌐</div>
         <div class="k-principle-content">
-          <h3>解析はデバイス上で完結</h3>
+          <h3>{t("onboarding.localTitle")}</h3>
           <p>
-            メールの解析・履歴・監査証跡はすべてこのデバイスの
-            ローカル DB (SQLCipher 暗号化) に保存され、
-            Kaname が運営するサーバーは存在しません。
-            Kaname ユーザー同士の会話では、メール本文は
-            MLS (RFC 9420) でエンドツーエンド暗号化されます。
+            {t("onboarding.localBody")}
           </p>
         </div>
       </div>
 
       <div class="k-step-controls">
-        <button class="k-btn-text" onClick={() => next("welcome")}>戻る</button>
+        <button class="k-btn-text" onClick={() => next("welcome")}>{t("onboarding.back")}</button>
         <button class="k-btn-primary" onClick={() => next("first_email")}>
-          続ける
+          {t("onboarding.continue")}
         </button>
       </div>
     </div>
@@ -188,24 +181,27 @@ export const Onboarding: Component<{ onComplete: () => void }> = (props) => {
     });
 
     const verdictLabel = (v: string) => ({
-      DANGEROUS: "⚠ 危険・BEC攻撃の可能性",
-      SUSPICIOUS: "⚠ 疑わしい・要注意",
-      ADVISORY: "△ 助言レベル",
-      SAFE: "✓ 安全",
+      DANGEROUS: t("onboarding.verdictDanger"),
+      SUSPICIOUS: t("onboarding.verdictSuspicious"),
+      ADVISORY: t("onboarding.verdictAdvisory"),
+      SAFE: t("onboarding.verdictSafe"),
     } as Record<string, string>)[v] ?? v;
 
     return (
       <div class="k-onboard-step">
-        <h2>実際の脅威を見てみましょう</h2>
+        <h2>{t("onboarding.demoTitle")}</h2>
         <p class="k-subtitle">
-          このデモメールを Kaname の実解析エンジンで解析しています
+          {t("onboarding.demoSubtitle")}
         </p>
 
         <div class="k-demo-mail-card k-bec-danger">
           <div class="k-demo-banner">
             {analysis()
-              ? `${verdictLabel(analysis()!.bec_verdict)} (スコア: ${(analysis()!.bec_score * 100).toFixed(0)}%)`
-              : failed() ? "解析を実行できませんでした" : "解析中…"}
+              ? t("onboarding.analysisResult", {
+                  label: verdictLabel(analysis()!.bec_verdict),
+                  score: (analysis()!.bec_score * 100).toFixed(0),
+                })
+              : failed() ? t("onboarding.analysisFailed") : t("onboarding.analyzing")}
           </div>
           <div class="k-demo-from">
             From: <strong>CFO</strong> &lt;cfo@<span class="k-typo">arnazon</span>-billing.com&gt;
@@ -220,7 +216,7 @@ export const Onboarding: Component<{ onComplete: () => void }> = (props) => {
 
         <Show when={analysis()}>
           <div class="k-detection-explanation">
-            <h3>検出された信号 (実解析の出力)</h3>
+            <h3>{t("onboarding.detectedSignalsTitle")}</h3>
             <ul>
               <For each={analysis()!.bec_signals}>
                 {(sig) => <li>✓ {sig}</li>}
@@ -228,20 +224,20 @@ export const Onboarding: Component<{ onComplete: () => void }> = (props) => {
             </ul>
             <Show when={analysis()!.bec_signals.length === 0}>
               <p style={{ "font-size": "12px", color: "#8B96A5" }}>
-                シグナルは検出されませんでした
+                {t("onboarding.noSignals")}
               </p>
             </Show>
           </div>
         </Show>
 
         <p class="k-callout">
-          💡 実際の受信トレイでもこの解析が毎日動作します。
+          {t("onboarding.callout")}
         </p>
 
         <div class="k-step-controls">
-          <button class="k-btn-text" onClick={() => next("principles")}>戻る</button>
+          <button class="k-btn-text" onClick={() => next("principles")}>{t("onboarding.back")}</button>
           <button class="k-btn-primary" onClick={() => next("ready")}>
-            理解しました
+            {t("onboarding.understood")}
           </button>
         </div>
       </div>
@@ -268,18 +264,18 @@ export const Onboarding: Component<{ onComplete: () => void }> = (props) => {
     return (
       <div class="k-onboard-step k-onboard-ready">
         <div class="k-success-icon">✓</div>
-        <h1>準備完了</h1>
+        <h1>{t("onboarding.readyTitle")}</h1>
         <p class="k-tagline">
-          あなたはすでに守られています
+          {t("onboarding.readyTagline")}
         </p>
 
         <div class="k-ready-features">
-          <div>🛡 BEC 検出は<strong>すでに動いています</strong></div>
-          <div>🔒 ローカル DB は<strong>すでに暗号化されています</strong></div>
+          <div>{t("onboarding.readyBecPrefix")}<strong>{t("onboarding.readyBecStrong")}</strong></div>
+          <div>{t("onboarding.readyMlsPrefix")}<strong>{t("onboarding.readyMlsStrong")}</strong></div>
         </div>
 
         <button class="k-btn-primary" onClick={props.onComplete} autofocus>
-          受信トレイを開く
+          {t("onboarding.openInbox")}
         </button>
       </div>
     );

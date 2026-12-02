@@ -106,7 +106,7 @@ export const Compose = (props: ComposeProps) => {
 
   const handleSend = async (skipPrecheck = false) => {
     if (!from().trim() || !to().trim() || !subject().trim() || !body().trim()) {
-      setError("差出人・宛先・件名・本文は必須です");
+      setError(t("compose.requiredError"));
       return;
     }
     const toList = to().split(/[,;]/).map(s => s.trim()).filter(Boolean);
@@ -193,11 +193,11 @@ export const Compose = (props: ComposeProps) => {
         gap: "12px",
       }}>
         <span style={{ "font-size": "14px", "font-weight": "600", flex: "1" }}>
-          新規メール
+          {t("compose.newMail")}
         </span>
         <button
           onClick={props.onClose}
-          aria-label="閉じる"
+          aria-label={t("compose.closeAria")}
           style={{
             background: "none", border: "none", cursor: "pointer",
             color: "#8B96A5", "font-size": "18px", padding: "0 4px",
@@ -229,7 +229,7 @@ export const Compose = (props: ComposeProps) => {
           color: "#FF6B70",
         }}>
           <div style={{ "font-weight": "600", "margin-bottom": "4px" }}>
-            ⚠ DLP 警告 — 機微情報が含まれている可能性があります
+            {t("compose.dlpWarningTitle")}
           </div>
           <ul style={{ margin: "0 0 8px", "padding-left": "18px" }}>
             <For each={dlpWarnings()}>{w => <li>{w}</li>}</For>
@@ -242,7 +242,7 @@ export const Compose = (props: ComposeProps) => {
                 "border-radius": "4px", padding: "4px 12px",
                 "font-size": "11px", "font-weight": "600", cursor: "pointer",
               }}
-            >それでも送信</button>
+            >{t("compose.sendAnyway")}</button>
             <button
               onClick={() => setDlpWarnings([])}
               style={{
@@ -250,7 +250,7 @@ export const Compose = (props: ComposeProps) => {
                 border: "1px solid #2A3441", "border-radius": "4px",
                 padding: "4px 12px", "font-size": "11px", cursor: "pointer",
               }}
-            >内容を修正する</button>
+            >{t("compose.fixContent")}</button>
           </div>
         </div>
       </Show>
@@ -259,21 +259,21 @@ export const Compose = (props: ComposeProps) => {
       <div style={{ padding: "12px 16px", display: "flex", "flex-direction": "column", gap: "8px" }}>
         <input
           type="email"
-          placeholder="差出人 (自分のメールアドレス)"
+          placeholder={t("compose.fromPlaceholder")}
           value={from()}
           onInput={e => setFrom(e.currentTarget.value)}
           style={inputStyle}
         />
         <input
           type="email"
-          placeholder="宛先 (カンマ区切りで複数可)"
+          placeholder={t("compose.toPlaceholder")}
           value={to()}
           onInput={e => setTo(e.currentTarget.value)}
           style={inputStyle}
         />
         <input
           type="text"
-          placeholder="件名"
+          placeholder={t("compose.subjectPlaceholder")}
           value={subject()}
           onInput={e => setSubject(e.currentTarget.value)}
           style={inputStyle}
@@ -282,7 +282,7 @@ export const Compose = (props: ComposeProps) => {
 
       {/* 本文エリア */}
       <textarea
-        placeholder="本文を入力..."
+        placeholder={t("compose.bodyPlaceholder")}
         value={body()}
         onInput={e => setBody(e.currentTarget.value)}
         style={{
@@ -314,20 +314,20 @@ export const Compose = (props: ComposeProps) => {
               checked={useMls()}
               onChange={e => setUseMls(e.currentTarget.checked)}
             />
-            🔐 MLS で暗号化して送信
+            {t("compose.mlsEncrypt")}
           </label>
           <span style={{ color: "#6B7A94" }}>
-            件名・本文はサーバにも表示されません (相手の Kaname のみ復号)
+            {t("compose.mlsDescription")}
           </span>
           {/* Phase 5: 照合状態を送信直前に表示 — 番号変更は警告、未検証は注意 */}
           <Show when={mlsPeer()?.safety_changed}>
             <span style={{ color: "#FF6B70" }}>
-              ⚠ 安全番号が照合時から変わっています — 鍵変更または中間者の可能性。別経路で再確認してください
+              {t("compose.safetyChanged")}
             </span>
           </Show>
           <Show when={!mlsPeer()?.safety_changed && !mlsPeer()?.verified}>
             <span style={{ color: "#FFB224" }}>
-              この相手とは安全番号が未照合です (セキュリティ画面で照合できます)
+              {t("compose.safetyUnverified")}
             </span>
           </Show>
         </div>
@@ -356,14 +356,14 @@ export const Compose = (props: ComposeProps) => {
             opacity: sending() ? 0.7 : 1,
           }}
         >
-          {sending() ? "送信中..." : "送信 (⌘↵)"}
+          {sending() ? t("compose.sending") : t("compose.send")}
         </button>
 
 
         <div style={{ flex: "1" }} />
 
         <span style={{ "font-size": "11px", color: "#8B96A5" }}>
-          Esc でキャンセル
+          {t("compose.escapeHint")}
         </span>
       </div>
     </div>

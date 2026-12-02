@@ -13,6 +13,7 @@
 
 import { createSignal, For, Show } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
+import { t } from "../i18n";
 
 interface ConnectResult {
   account_id: string;
@@ -56,7 +57,7 @@ export function MailConnect() {
 
   const connect = async () => {
     if (!url().trim() || !token().trim()) {
-      setError("サーバ URL と認証トークンを入力してください。");
+      setError(t("connect.requiredError"));
       return;
     }
     setBusy(true); setError(null); setEmails([]);
@@ -94,12 +95,12 @@ export function MailConnect() {
   return (
     <div style={{ padding: "24px", "max-width": "900px", margin: "0 auto" }}>
       <h2 style={{ "font-size": "20px", "font-weight": "600", "margin-bottom": "6px" }}>
-        サーバに接続
+        {t("connect.title")}
       </h2>
       <p style={{ color: "#8B96A5", "font-size": "13px", "margin-bottom": "16px", "line-height": "1.7" }}>
-        JMAP サーバに接続してメールを受信し、各通に BEC 判定を付けて表示します。
-        <strong>認証トークンはメモリ内にのみ保持し、ディスクには保存しません</strong>
-        （安全に保管できるまで保存しない方針のため、起動のたびに接続が必要です）。
+        {t("connect.introPre")}
+        <strong>{t("connect.introStrong")}</strong>
+        {t("connect.introPost")}
       </p>
 
       <Show when={!session()}>
@@ -114,7 +115,7 @@ export function MailConnect() {
             type="password" value={token()}
             onInput={(e) => setToken(e.currentTarget.value)}
             onKeyDown={(e) => { if (e.key === "Enter") void connect(); }}
-            placeholder="Bearer トークン"
+            placeholder={t("connect.tokenPlaceholder")}
             style={{ padding: "10px 12px", "border-radius": "8px", border: "1px solid #C3CBD4", "font-size": "14px" }}
           />
           <button
@@ -126,7 +127,7 @@ export function MailConnect() {
               cursor: busy() ? "default" : "pointer",
             }}
           >
-            {busy() ? "接続中..." : "接続する"}
+            {busy() ? t("connect.connecting") : t("connect.connect")}
           </button>
         </div>
       </Show>
@@ -146,11 +147,11 @@ export function MailConnect() {
               display: "flex", "align-items": "center", gap: "12px",
               "margin-bottom": "12px", "font-size": "13px",
             }}>
-              <span style={{ color: "#1E5B2A", "font-weight": "600" }}>接続中</span>
-              <span style={{ color: "#8B96A5" }}>アカウント: {s().account_id}</span>
+              <span style={{ color: "#1E5B2A", "font-weight": "600" }}>{t("connect.connected")}</span>
+              <span style={{ color: "#8B96A5" }}>{t("connect.account", { id: s().account_id })}</span>
               {/* D44: 自組織ドメインは検出結果を明示する (誤検出に気付けるよう)。 */}
               <Show when={s().org_domain}>
-                {(d) => <span style={{ color: "#8B96A5" }}>組織ドメイン: {d()}</span>}
+                {(d) => <span style={{ color: "#8B96A5" }}>{t("connect.orgDomain", { domain: d() })}</span>}
               </Show>
               <button
                 onClick={() => void disconnect()}
@@ -159,7 +160,7 @@ export function MailConnect() {
                   border: "1px solid #C3CBD4", background: "#fff",
                   "font-size": "12px", cursor: "pointer",
                 }}
-              >切断</button>
+              >{t("connect.disconnect")}</button>
             </div>
 
             <div style={{ display: "flex", gap: "8px", "flex-wrap": "wrap", "margin-bottom": "16px" }}>
@@ -198,7 +199,7 @@ export function MailConnect() {
                           "font-size": "11px", "font-weight": "700", "white-space": "nowrap",
                         }}>{e.bec_verdict}</span>
                         <span style={{ flex: "1", overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" }}>
-                          {e.subject || "(件名なし)"}
+                          {e.subject || t("inbox.noSubject")}
                         </span>
                         <span style={{ color: "#8B96A5", "white-space": "nowrap" }}>
                           {e.from_name || e.from_addr}
