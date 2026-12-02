@@ -175,7 +175,7 @@
 | D11 | `AiAccessController` が未配線 + `SensitivityLabel` 供給元が存在しない | `kaname-ai::threat_intel`, `kaname-dlp` | DLPラベルでAI処理をブロックする `AiAccessController` (HMAC監査チェーン付き) は完全実装済みだが、`dual_llm`/`preflight`/UI のどこからも呼ばれない。さらに入力の `SensitivityLabel` (Public〜LegalPrivilege) を生成するコードが皆無 — `DlpResult` は `Action` (Allow/Warn/Block) しか出力しない。ドキュメント上は「DLP分類→AI処理ブロック」設計だが配線が欠落 | `DlpResult`/`ClassifierId` から `SensitivityLabel` を導出する変換アダプターを追加し、`QuarantinedLlm::analyze()` 前段で `check_and_record()` を呼ぶ |
 | D12 | ~~`kaname-ssa` (送信者文体認証) が孤島クレート~~ **(2026-07 解消)** | `kaname-ssa` | `assess_self_send_anomaly` (AiTMアカウント乗っ取り検出) 等は実装・テスト済みだが、ワークスペース全体のどこからも呼ばれない。`kaname-ui`/`kaname-bec` の依存にも含まれない | 送信フローへの統合。`contains_financial_request` 判定は `kaname-oobv::OobvRecommender` の既存ロジックと重複するため共有化も検討。警告UX (いつ・どう出すか) の設計が必要 |
 | D13 | ~~`kaname-saas-guard` がどこからも依存されない孤立クレート~~ **(2026-07 解消)** | `kaname-saas-guard` | フェーズ3でプロンプト注入検査を追加したが、クレート自体がワークスペース中どのクレートからも `path` 依存されておらず、メール受信パイプラインで一度も実行されない | メール受信フロー (D10のバックエンド統合) にSaaSリンク検査を組み込む統合ポイント設計が必要 |
-| D14 | `kaname-mls` の Commit 処理でメンバーシップ変更が常に空配列 | `kaname-mls` | `process_incoming` の Commit 分岐が `MembershipChange { added: vec![], removed: vec![] }` をハードコードで返し、誰が追加/削除されたか呼び出し側に伝わらない | `Envelope` に membership diff を運ぶフィールド追加が必要なデータモデル変更。D1 (openmls統合) と合わせて対応するのが自然 |
+| D14 | ~~`kaname-mls` の Commit 処理でメンバーシップ変更が常に空配列~~ **(2026-12-02 解消)** | `kaname-mls` | `process_incoming` の Commit 分岐が `MembershipChange { added: vec![], removed: vec![] }` をハードコードで返し、誰が追加/削除されたか呼び出し側に伝わらなかった。UI は常に「追加 0 名、削除 0 名」と表示していた | 解消済み。`Envelope` の wire schema は変えず、検証済み Commit 適用前後の openmls メンバー集合を比較して added/removed を導出し、受信側の `mls_conversations.members_json` 帳簿も更新する。追加・削除それぞれの実 openmls 回帰テストを持つ |
 
 ## 2026-07-13 に実施した依存不要の改善 (D1〜D9とは別枠、実施済み)
 

@@ -26,7 +26,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 use openmls::framing::MlsMessageIn;
@@ -769,6 +769,28 @@ impl MlsMailClient {
         }
     }
 
+    /// Commit 適用後の会話メンバーとエポックを永続化する。
+    ///
+    /// 受信側には `Conversation` オブジェクトが渡されないため、
+    /// openmls の現在メンバー集合から帳簿を直接更新する。
+    fn persist_membership(
+        &self,
+        conv_id: &ConversationId,
+        epoch: u64,
+        members: &BTreeSet<EmailAddress>,
+    ) {
+        self.persist_epoch(conv_id, epoch);
+        let members_json =
+            serde_json::to_string(&members.iter().map(|m| m.as_str()).collect::<Vec<_>>())
+                .unwrap_or_else(|_| "[]".to_string());
+        if let Err(e) = self.meta.execute(
+            "UPDATE mls_conversations SET members_json = ?2 WHERE conv_id = ?1",
+            rusqlite::params![conv_id.0.as_slice(), members_json],
+        ) {
+            tracing::warn!(error = %e, "会話メンバーの永続化に失敗");
+        }
+    }
+
     /// 処理済み Welcome をリプレイ帳簿に永続化する。
     fn persist_seen_welcome(&self, conv_id: &ConversationId, epoch: u64) {
         if let Err(e) = self.meta.execute(
@@ -1242,8 +1264,12 @@ impl MlsMailClient {
                     }
                 }
 
-                // 実 Commit を openmls に処理させる
-                let merged_epoch = {
+                // 実 Commit を openmls に処理させる。
+                //
+                // membership diff はエンベロープに載せず、検証済み Commit の
+                // 適用前後で openmls グループ状態を比較して導出する。送信側が
+                // 申告した差分を信用する必要がなく、ワイヤー形式も変えない。
+                let (merged_epoch, added, removed, current_members) = {
                     let group =
                         self.groups
                             .get_mut(&envelope.conversation_id)
@@ -1252,6 +1278,7 @@ impl MlsMailClient {
                                     envelope.conversation_id.as_hex(),
                                 )
                             })?;
+                    let before = group_member_emails(group);
                     let msg_in = MlsMessageIn::tls_deserialize_exact(&envelope.wire_bytes)
                         .map_err(|e| MlsMailError::Malformed(format!("Commit パース失敗: {e}")))?;
                     let protocol_msg = msg_in.try_into_protocol_message().map_err(|e| {
@@ -1267,16 +1294,19 @@ impl MlsMailClient {
                             .merge_staged_commit(&self.provider, *staged)
                             .map_err(|e| MlsMailError::Mls(format!("Commit マージ失敗: {e:?}")))?;
                     }
-                    group.epoch().as_u64()
+                    let after = group_member_emails(group);
+                    let added = after.difference(&before).cloned().collect::<Vec<_>>();
+                    let removed = before.difference(&after).cloned().collect::<Vec<_>>();
+                    (group.epoch().as_u64(), added, removed, after)
                 };
                 self.epochs
                     .insert(envelope.conversation_id.clone(), merged_epoch);
-                self.persist_epoch(&envelope.conversation_id, merged_epoch);
+                self.persist_membership(&envelope.conversation_id, merged_epoch, &current_members);
 
                 Ok(IncomingResult::MembershipChange {
                     conversation_id: envelope.conversation_id.clone(),
-                    added: vec![],
-                    removed: vec![],
+                    added,
+                    removed,
                 })
             }
 
@@ -1388,6 +1418,22 @@ impl MlsMailClient {
 // ============================================================================
 // ユーティリティ
 // ============================================================================
+
+/// openmls グループの現在メンバーを Kaname アドレス集合として返す。
+///
+/// BasicCredential の identity はメールアドレスである。MLS 的には任意
+/// バイト列を許容するため、UTF-8/アドレスとして解釈できない credential は
+/// 表現できずここでは除外する (Kaname の生成する credential は全て適格)。
+fn group_member_emails(group: &MlsGroup) -> BTreeSet<EmailAddress> {
+    group
+        .members()
+        .filter_map(|m| {
+            std::str::from_utf8(m.credential.serialized_content())
+                .ok()
+                .and_then(|s| EmailAddress::parse(s).ok())
+        })
+        .collect()
+}
 
 /// Kaname ドメインかどうかを判定する。
 fn is_kaname_domain(email: &str) -> bool {
@@ -1599,6 +1645,123 @@ mod tests {
         let bob_kp = bob.generate_key_package().unwrap();
         let bob_email = EmailAddress::parse("bob@kaname.app").unwrap();
         assert!(admin.add_member(&mut conv, bob_email, bob_kp).is_err());
+    }
+
+    #[test]
+    fn commit_追加メンバー差分が返る() {
+        // D14 回帰: Commit 処理後の MembershipChange が常に
+        // added/removed 空配列だった。UI はこの件数をそのまま表示するため、
+        // 実際にメンバーが追加されても「追加 0 名」と偽って表示されていた。
+        let mut alice = make_client("alice@kaname.app");
+        let mut bob = make_client("bob@kaname.app");
+        let carol = make_client("carol@kaname.app");
+
+        let bob_email = EmailAddress::parse("bob@kaname.app").unwrap();
+        let bob_kp = bob.generate_key_package().unwrap();
+        let (mut alice_conv, welcome_env) = alice.start_one_to_one(bob_email, bob_kp).unwrap();
+        let joined = bob.process_incoming(&welcome_env).unwrap();
+        assert!(matches!(joined, IncomingResult::WelcomeJoined(_)));
+
+        // 公開 API は 1:1 会話への追加を拒否するが、MLS グループ自体の
+        // Commit 処理を検査する目的なので Team 種別に昇格した状態を作る。
+        alice_conv.kind = ConversationKind::Team { max_members: 8 };
+        let carol_email = EmailAddress::parse("carol@kaname.app").unwrap();
+        let carol_kp = carol.generate_key_package().unwrap();
+        let commit_env = alice
+            .add_member(&mut alice_conv, carol_email.clone(), carol_kp)
+            .unwrap();
+
+        let result = bob.process_incoming(&commit_env).unwrap();
+        match result {
+            IncomingResult::MembershipChange { added, removed, .. } => {
+                assert_eq!(
+                    added,
+                    vec![carol_email.clone()],
+                    "追加された Carol が報告されるべき"
+                );
+                assert!(removed.is_empty(), "削除者はいない");
+            }
+            other => panic!("MembershipChange を期待: {other:?}"),
+        }
+
+        let roster = bob
+            .list_conversations()
+            .into_iter()
+            .find(|c| c.id == commit_env.conversation_id)
+            .expect("Bob の会話帳簿が残っているべき");
+        assert!(
+            roster.members.contains(&carol_email),
+            "帳簿のメンバー一覧にも Carol が反映されるべき: {:?}",
+            roster.members
+        );
+    }
+
+    #[test]
+    fn commit_削除メンバー差分が返る() {
+        let mut alice = make_client("alice@kaname.app");
+        let mut bob = make_client("bob@kaname.app");
+        let mut carol = make_client("carol@kaname.app");
+
+        let bob_email = EmailAddress::parse("bob@kaname.app").unwrap();
+        let bob_kp = bob.generate_key_package().unwrap();
+        let (mut alice_conv, welcome_env) =
+            alice.start_one_to_one(bob_email.clone(), bob_kp).unwrap();
+        assert!(matches!(
+            bob.process_incoming(&welcome_env).unwrap(),
+            IncomingResult::WelcomeJoined(_)
+        ));
+
+        // 3 人グループを作り、Carol から見た Bob 削除 Commit を検査する。
+        alice_conv.kind = ConversationKind::Team { max_members: 8 };
+        let carol_email = EmailAddress::parse("carol@kaname.app").unwrap();
+        let carol_kp = carol.generate_key_package().unwrap();
+        let add_env = alice
+            .add_member(&mut alice_conv, carol_email, carol_kp)
+            .unwrap();
+        assert!(matches!(
+            carol.process_incoming(&add_env).unwrap(),
+            IncomingResult::WelcomeJoined(_)
+        ));
+        assert!(matches!(
+            bob.process_incoming(&add_env).unwrap(),
+            IncomingResult::MembershipChange { .. }
+        ));
+
+        let (commit, welcome, _group_info) = {
+            let group = alice.groups.get_mut(&alice_conv.id).unwrap();
+            let bob_index = group
+                .members()
+                .find(|m| m.credential.serialized_content() == bob_email.as_str().as_bytes())
+                .map(|m| m.index)
+                .unwrap();
+            group
+                .remove_members(&alice.provider, &alice.signer, &[bob_index])
+                .unwrap()
+        };
+        alice
+            .groups
+            .get_mut(&alice_conv.id)
+            .unwrap()
+            .merge_pending_commit(&alice.provider)
+            .unwrap();
+        let epoch = alice.groups.get(&alice_conv.id).unwrap().epoch().as_u64();
+        let remove_env = Envelope {
+            conversation_id: alice_conv.id.clone(),
+            epoch,
+            kind: EnvelopeKind::Commit,
+            ciphersuite: alice.identity.default_ciphersuite,
+            wire_bytes: commit.tls_serialize_detached().unwrap(),
+            welcome: welcome.map(|w| w.tls_serialize_detached().unwrap()),
+        };
+
+        let result = carol.process_incoming(&remove_env).unwrap();
+        match result {
+            IncomingResult::MembershipChange { added, removed, .. } => {
+                assert!(added.is_empty(), "追加者はいない");
+                assert_eq!(removed, vec![bob_email], "削除された Bob が報告されるべき");
+            }
+            other => panic!("MembershipChange を期待: {other:?}"),
+        }
     }
 
     #[test]
