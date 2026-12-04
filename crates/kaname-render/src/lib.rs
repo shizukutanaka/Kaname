@@ -105006,26 +105006,39 @@ pub fn sanitize_html(raw: &RawHtml) -> SanitizedBody {
     let allowed_url_schemes: HashSet<&str> =
         ["http", "https", "mailto", "cid"].iter().copied().collect();
 
-    let mut builder = Builder::default();
-    builder
-        .tags(allowed_tags)
-        .tag_attributes(tag_attr_map)
-        .clean_content_tags(strip_content_tags)
-        .url_schemes(allowed_url_schemes)
-        .link_rel(Some("noopener noreferrer"));
-
-    let cleaned = builder.clean(&raw.0).to_string();
-
+    // 検証 (ammonia clean + img src ポストフィルタ) を1つの手続きにまとめる。
     // img src の追加検証: cid: 以外のスキームを持つ src 属性を除去する。
     // ammonia のグローバル url_schemes は href にも影響するため、
     // img src だけを cid: に限定するポストフィルタを適用する。
-    let cleaned = strip_non_cid_img_src(&cleaned);
+    let clean_and_filter = |input: &str| -> String {
+        let mut builder = Builder::default();
+        builder
+            .tags(allowed_tags.clone())
+            .tag_attributes(tag_attr_map.clone())
+            .clean_content_tags(strip_content_tags.clone())
+            .url_schemes(allowed_url_schemes.clone())
+            .link_rel(Some("noopener noreferrer"));
+        let cleaned = builder.clean(input).to_string();
+        strip_non_cid_img_src(&cleaned)
+    };
+
+    let cleaned = clean_and_filter(&raw.0);
 
     // BiDi override とゼロ幅文字をストリップ (ammonia 通過後に追加フィルタ)
-    let out: String = cleaned
+    let stripped: String = cleaned
         .chars()
         .filter(|c| !is_bidi_override(*c) && !is_zero_width(*c))
         .collect();
+
+    // #891: 検証は「最後の変換の後」にも置かなければならない。
+    // 旧順序 (検証 → 文字除去) では、除去によって初めて禁止スキームが
+    // 組み上がる入力がすり抜けた (例: href=file<U+FEFF>:/s が除去後に
+    // href="file:/s" になる。文字参照 &#xfeff; 経由でも同型)。
+    // 除去後の文字列をもう一度同じ検証に通すことで、組み上がった
+    // スキームを落とす。2回目の入力には実体化した不可視文字も生きた
+    // 文字参照も残らない (1回目のパースで全て実文字化され除去済み、
+    // テキスト中の & は &amp; にエスケープされる) ため、2回で収束する。
+    let out = clean_and_filter(&stripped);
 
     SanitizedBody {
         inner: out,
@@ -107360,6 +107373,61 @@ mod tests {
         assert!(
             !out.as_str().contains("javascript:"),
             "javascript: href must be blocked"
+        );
+    }
+
+    #[test]
+    fn invisible_char_in_href_cannot_form_file_scheme() {
+        // #891: href 内の U+FEFF は ammonia のスキーム判定をすり抜け
+        // (相対 URL と解釈される)、通過後のゼロ幅除去で初めて
+        // "file:" スキームが組み上がっていた (順序逆転バイパス)。
+        let out = sanitize_html(&raw("<a href=file\u{FEFF}:/s>x</a>"));
+        assert!(
+            !out.as_str().contains("file:"),
+            "file: scheme must not be formed by stripping: {}",
+            out.as_str()
+        );
+        // 引用符つきでも同じ
+        let out = sanitize_html(&raw("<a href=\"file\u{FEFF}:/s\">x</a>"));
+        assert!(
+            !out.as_str().contains("file:"),
+            "file: scheme must not be formed by stripping (quoted): {}",
+            out.as_str()
+        );
+        // 数値文字参照で埋めた U+FEFF も同じ経路を辿る
+        let out = sanitize_html(&raw("<a href=\"file&#xFEFF;:/s\">x</a>"));
+        assert!(
+            !out.as_str().contains("file:"),
+            "file: scheme must not be formed via entity: {}",
+            out.as_str()
+        );
+        // ゼロ幅スペースで割った javascript: も組み上がってはならない
+        let out = sanitize_html(&raw("<a href=\"java\u{200B}script:alert(1)\">x</a>"));
+        assert!(
+            !out.as_str().contains("javascript:"),
+            "javascript: scheme must not be formed by stripping: {}",
+            out.as_str()
+        );
+        // 正常なリンクは不可視文字入りのテキストでも生き残る
+        let out = sanitize_html(&raw("<a href=\"https://example.com\">a\u{FEFF}b</a>"));
+        assert!(
+            out.as_str().contains("https://example.com"),
+            "benign href must survive: {}",
+            out.as_str()
+        );
+        assert!(!out.as_str().contains('\u{FEFF}'));
+    }
+
+    #[test]
+    fn fuzz_crash_891_input_is_neutralized() {
+        // Issue #891 の実クラッシュ入力 (crash-dfc7ec3b4783df7ab765166ba492511b2b7004c7)。
+        // ファズ不変条件: 出力の href に file: 等の禁止スキームが残らない。
+        let crash = "/<a href=file\u{FEFF}:/s>i#r><a href=file:/s>y#r> i#r><c\u{1}\0\0la href=file:/s>y#r>il<a href=file:/s>y#r>\"o'g<s/r\n i*s\"o'g<s/\"\n*s";
+        let out = sanitize_html(&raw(crash));
+        assert!(
+            !out.as_str().contains("file:"),
+            "crash input must not leave file: hrefs: {}",
+            out.as_str()
         );
     }
 
