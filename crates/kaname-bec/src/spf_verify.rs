@@ -10,8 +10,9 @@
 //! # 対応範囲
 //!
 //! 新規依存を増やさず標準ライブラリのみで実装するため、対応する mechanism は
-//! `ip4` / `ip6` / `a` / `mx` / `include` / `all` / `redirect` に限る。
-//! `ptr` / `exists` やマクロ (`%{...}`) を含むレコードは、それらが判定を
+//! `ip4` / `ip6` / `a` / `mx` / `exists` / `include` / `all` / `redirect` と、
+//! 基本マクロ・transformer の展開に限る。
+//! `ptr` や未対応形式のマクロ (`%{...}`) を含むレコードは、それらが判定を
 //! 左右し得る場合に限り `Neutral` を返す。すなわち「分からないものを
 //! pass/fail と偽らない」ことを優先し、決定的に分かる場合だけシグナル化する。
 //!
@@ -53,6 +54,14 @@ pub struct SpfVerification {
     pub detail: String,
 }
 
+struct MacroContext {
+    sender: String,
+    sender_local: String,
+    sender_domain: String,
+    ip: IpAddr,
+    helo: Option<String>,
+}
+
 /// 生メッセージについて SPF を独立評価する。
 ///
 /// `fallback_return_path` は生メッセージに `Return-Path:` が無い場合にのみ
@@ -67,22 +76,43 @@ pub fn verify_message(
     let raw = String::from_utf8_lossy(raw_message);
     let received = header_values(&raw, "received").into_iter().next()?;
     let source_ip = extract_source_ip(&received)?;
-    let sender_domain = header_values(&raw, "return-path")
+    let helo = extract_helo_domain(&received);
+    let return_path_values = header_values(&raw, "return-path");
+    let null_return_path = return_path_values
+        .first()
+        .is_some_and(|value| value.trim() == "<>");
+    let return_path_missing = return_path_values.is_empty();
+    let sender = return_path_values
         .into_iter()
-        .find_map(|v| crate::extract_domain(&v).map(str::to_string))
+        .find_map(|v| extract_mailbox(&v))
+        .or_else(|| return_path_missing.then(|| fallback_return_path.and_then(extract_mailbox))?)
         .or_else(|| {
-            fallback_return_path.and_then(|v| crate::extract_domain(v).map(str::to_string))
+            if null_return_path {
+                helo.as_ref().map(|domain| format!("postmaster@{domain}"))
+            } else {
+                None
+            }
         })?;
-    let sender_domain = normalize_domain(&sender_domain);
-    if sender_domain.is_empty() {
+    let (sender_local, sender_domain) = sender.split_once('@')?;
+    let sender_local = sender_local.to_ascii_lowercase();
+    let sender_domain = normalize_domain(sender_domain);
+    if sender_local.is_empty() || sender_domain.is_empty() {
         return None;
     }
+    let macro_context = MacroContext {
+        sender,
+        sender_local,
+        sender_domain: sender_domain.clone(),
+        ip: source_ip,
+        helo,
+    };
     let mut lookups = 0usize;
     let mut visited = Vec::new();
     let (status, detail) = evaluate_domain(
         resolver,
         source_ip,
         &sender_domain,
+        &macro_context,
         0,
         &mut lookups,
         &mut visited,
@@ -193,6 +223,191 @@ fn normalize_domain(domain: &str) -> String {
     domain.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// ヘッダ値または envelope 文字列から mailbox 本体を取り出す。
+fn extract_mailbox(value: &str) -> Option<String> {
+    let value = value.trim();
+    let inner = if let (Some(open), Some(close)) = (value.find('<'), value.rfind('>')) {
+        if close > open {
+            &value[open + 1..close]
+        } else {
+            value
+        }
+    } else {
+        value
+    };
+    let token = inner
+        .split_whitespace()
+        .last()
+        .unwrap_or(inner)
+        .trim_matches(|c| matches!(c, '<' | '>' | ',' | ';' | '(' | ')'));
+    let (local, domain) = token.split_once('@')?;
+    if local.is_empty() || domain.is_empty() {
+        return None;
+    }
+    Some(format!("{}@{}", local, domain).to_ascii_lowercase())
+}
+
+/// 最上位 Received の `from` 直後にある HELO/EHLO 名を取り出す。
+fn extract_helo_domain(received: &str) -> Option<String> {
+    let lower = received.to_ascii_lowercase();
+    let start = lower.find("from ")? + 5;
+    let token = received[start..].split_whitespace().next()?;
+    let token = token.trim_matches(|c| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'));
+    if token.is_empty() || token.contains(['/', '@']) || token.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let domain = normalize_domain(token);
+    (!domain.is_empty()).then_some(domain)
+}
+
+/// SPF マクロ (`%{...}`) を RFC 7208 §7.2/§7.3 に従って展開する。
+/// `%{p}` (PTR 検証が必要) と `exp` 専用の c/r/t は未対応とし、
+/// 呼び出し側で中立に倒す。
+fn expand_macros(input: &str, context: &MacroContext, current_domain: &str) -> Result<String, ()> {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos] != b'%' {
+            let next = input[pos..].find('%').map_or(input.len(), |i| pos + i);
+            out.push_str(&input[pos..next]);
+            pos = next;
+            continue;
+        }
+        if bytes.get(pos + 1) == Some(&b'%') {
+            out.push('%');
+            pos += 2;
+            continue;
+        }
+        if bytes.get(pos + 1) == Some(&b'_') {
+            out.push(' ');
+            pos += 2;
+            continue;
+        }
+        if bytes.get(pos + 1) == Some(&b'-') {
+            out.push_str("%20");
+            pos += 2;
+            continue;
+        }
+        if bytes.get(pos + 1) != Some(&b'{') {
+            return Err(());
+        }
+        let Some(end_offset) = input[pos + 2..].find('}') else {
+            return Err(());
+        };
+        let end = pos + 2 + end_offset;
+        let spec = &input[pos + 2..end];
+        let replacement = expand_macro_spec(spec, context, current_domain)?;
+        out.push_str(&replacement);
+        pos = end + 1;
+    }
+    Ok(out)
+}
+
+fn expand_macro_spec(
+    spec: &str,
+    context: &MacroContext,
+    current_domain: &str,
+) -> Result<String, ()> {
+    let Some(letter) = spec.as_bytes().first().copied() else {
+        return Err(());
+    };
+    if !letter.is_ascii_alphabetic() {
+        return Err(());
+    }
+    let uppercase = letter.is_ascii_uppercase();
+    let lower = letter.to_ascii_lowercase();
+    if matches!(lower, b'p' | b'c' | b'r' | b't') {
+        return Err(());
+    }
+    let raw = match lower {
+        b's' => context.sender.clone(),
+        b'l' => context.sender_local.clone(),
+        b'o' => context.sender_domain.clone(),
+        b'd' => current_domain.to_string(),
+        b'i' => match context.ip {
+            IpAddr::V4(ip) => ip.to_string(),
+            IpAddr::V6(ip) => ipv6_spf_dot_format(ip),
+        },
+        b'v' => match context.ip {
+            IpAddr::V4(_) => "in-addr".to_string(),
+            IpAddr::V6(_) => "ip6".to_string(),
+        },
+        b'h' => context.helo.clone().ok_or(())?,
+        _ => return Err(()),
+    };
+
+    let mut idx = 1usize;
+    let digit_start = idx;
+    while spec.as_bytes().get(idx).is_some_and(u8::is_ascii_digit) {
+        idx += 1;
+    }
+    let digits = if digit_start == idx {
+        None
+    } else {
+        let value = spec[digit_start..idx].parse::<usize>().map_err(|_| ())?;
+        if value == 0 {
+            return Err(());
+        }
+        Some(value)
+    };
+    let reverse = if spec.as_bytes().get(idx) == Some(&b'r') {
+        idx += 1;
+        true
+    } else {
+        false
+    };
+    let delimiters = if idx == spec.len() { "." } else { &spec[idx..] };
+    if delimiters
+        .bytes()
+        .any(|b| !matches!(b, b'.' | b'-' | b'+' | b',' | b'/' | b'_' | b'='))
+    {
+        return Err(());
+    }
+
+    let mut parts: Vec<&str> = raw.split(|c| delimiters.contains(c)).collect();
+    if reverse {
+        parts.reverse();
+    }
+    if let Some(digits) = digits {
+        if digits < parts.len() {
+            parts = parts.split_off(parts.len() - digits);
+        }
+    }
+    let expanded = parts.join(".");
+    if uppercase {
+        Ok(url_escape_macro(&expanded))
+    } else {
+        Ok(expanded)
+    }
+}
+
+/// IPv6 の `%{i}` 用に 32 個のニブルをドット区切りで並べる。
+fn ipv6_spf_dot_format(ip: std::net::Ipv6Addr) -> String {
+    ip.octets()
+        .iter()
+        .flat_map(|octet| [octet >> 4, octet & 0x0f])
+        .map(|nibble| {
+            char::from_digit(u32::from(nibble), 16)
+                .unwrap_or('0')
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn url_escape_macro(value: &str) -> String {
+    let mut escaped = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            escaped.push(char::from(byte));
+        } else {
+            escaped.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    escaped
+}
+
 // ============================================================================
 // SPF 評価
 // ============================================================================
@@ -201,6 +416,7 @@ fn evaluate_domain(
     resolver: &dyn DkimKeyResolver,
     ip: IpAddr,
     domain: &str,
+    macro_context: &MacroContext,
     depth: usize,
     lookups: &mut usize,
     visited: &mut Vec<String>,
@@ -253,7 +469,16 @@ fn evaluate_domain(
             SpfVerificationStatus::None,
             format!("{domain} に SPF レコードがありません"),
         ),
-        [record] => evaluate_record(resolver, ip, &domain, record, depth, lookups, visited),
+        [record] => evaluate_record(
+            resolver,
+            ip,
+            &domain,
+            macro_context,
+            record,
+            depth,
+            lookups,
+            visited,
+        ),
         _ => (
             SpfVerificationStatus::Neutral,
             format!("{domain} に複数の SPF レコードがあります"),
@@ -263,10 +488,12 @@ fn evaluate_domain(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_record(
     resolver: &dyn DkimKeyResolver,
     ip: IpAddr,
     domain: &str,
+    macro_context: &MacroContext,
     record: &str,
     depth: usize,
     lookups: &mut usize,
@@ -330,13 +557,27 @@ fn evaluate_record(
             }
         }
         if let Some(target) = mechanism.strip_prefix("include:") {
-            if target.is_empty() || target.contains("%{") {
+            if target.is_empty() {
                 return (
                     SpfVerificationStatus::Neutral,
-                    format!("{domain} の include target `{target}` は未対応形式です"),
+                    format!("{domain} の include target が空です"),
                 );
             }
-            let (child, _) = evaluate_domain(resolver, ip, target, depth + 1, lookups, visited);
+            let Ok(expanded_target) = expand_macros(target, macro_context, domain) else {
+                return (
+                    SpfVerificationStatus::Neutral,
+                    format!("{domain} の include target `{target}` は未対応のマクロ形式です"),
+                );
+            };
+            let (child, _) = evaluate_domain(
+                resolver,
+                ip,
+                &expanded_target,
+                macro_context,
+                depth + 1,
+                lookups,
+                visited,
+            );
             // RFC 7208: include は子ドメインの Pass だけを親側の一致として扱う。
             // 子が Fail/Neutral/None でも親レコードの次 mechanism へ進む。
             if child == SpfVerificationStatus::Pass {
@@ -358,7 +599,7 @@ fn evaluate_record(
         }
 
         if mechanism == "a" || mechanism.starts_with("a:") || mechanism.starts_with("a/") {
-            match evaluate_a_mechanism(resolver, ip, domain, mechanism, lookups) {
+            match evaluate_a_mechanism(resolver, ip, domain, macro_context, mechanism, lookups) {
                 MechanismOutcome::Match => {
                     return (
                         status_for_qualifier(qualifier),
@@ -372,7 +613,7 @@ fn evaluate_record(
             }
         }
         if mechanism == "mx" || mechanism.starts_with("mx:") || mechanism.starts_with("mx/") {
-            match evaluate_mx_mechanism(resolver, ip, domain, mechanism, lookups) {
+            match evaluate_mx_mechanism(resolver, ip, domain, macro_context, mechanism, lookups) {
                 MechanismOutcome::Match => {
                     return (
                         status_for_qualifier(qualifier),
@@ -386,7 +627,22 @@ fn evaluate_record(
             }
         }
 
-        // ptr/exists は追加仕様が必要。マクロも未対応。未対応 mechanism は一致する
+        if let Some(target) = mechanism.strip_prefix("exists:") {
+            match evaluate_exists_mechanism(resolver, domain, macro_context, target, lookups) {
+                MechanismOutcome::Match => {
+                    return (
+                        status_for_qualifier(qualifier),
+                        format!("{domain} の `{term}` に一致しました"),
+                    );
+                }
+                MechanismOutcome::NoMatch => continue,
+                MechanismOutcome::Unknown(detail) => {
+                    return (SpfVerificationStatus::Neutral, detail);
+                }
+            }
+        }
+
+        // ptr は逆引き検証が必要。未対応形式のマクロもある。未対応 mechanism は一致する
         // かもしれず、一致すれば
         // 後続 mechanism は評価されない。したがって後続の -all を確定結果に
         // 使わず、この時点で中立に倒す (先に確定した supported match は有効)。
@@ -397,13 +653,27 @@ fn evaluate_record(
     }
 
     if let Some(target) = redirect {
-        if target.is_empty() || target.contains("%{") {
+        if target.is_empty() {
             return (
                 SpfVerificationStatus::Neutral,
-                format!("{domain} の redirect が未対応形式です"),
+                format!("{domain} の redirect が空です"),
             );
         }
-        return evaluate_domain(resolver, ip, &target, depth + 1, lookups, visited);
+        let Ok(expanded_target) = expand_macros(&target, macro_context, domain) else {
+            return (
+                SpfVerificationStatus::Neutral,
+                format!("{domain} の redirect が未対応のマクロ形式です"),
+            );
+        };
+        return evaluate_domain(
+            resolver,
+            ip,
+            &expanded_target,
+            macro_context,
+            depth + 1,
+            lookups,
+            visited,
+        );
     }
     (
         SpfVerificationStatus::Neutral,
@@ -424,6 +694,7 @@ fn evaluate_a_mechanism(
     resolver: &dyn DkimKeyResolver,
     ip: IpAddr,
     domain: &str,
+    macro_context: &MacroContext,
     mechanism: &str,
     lookups: &mut usize,
 ) -> MechanismOutcome {
@@ -432,11 +703,11 @@ fn evaluate_a_mechanism(
             "{domain} の SPF a mechanism `{mechanism}` が不正です"
         ));
     };
-    if target.contains("%{") {
+    let Ok(target) = expand_macros(&target, macro_context, domain) else {
         return MechanismOutcome::Unknown(format!(
-            "{domain} の SPF a mechanism `{mechanism}` は未対応のマクロを含みます"
+            "{domain} の SPF a mechanism `{mechanism}` は未対応のマクロ形式です"
         ));
-    }
+    };
     if !consume_lookup(lookups) {
         return MechanismOutcome::Unknown("SPF DNS lookup 上限 (10) を超えました".to_string());
     }
@@ -449,6 +720,7 @@ fn evaluate_mx_mechanism(
     resolver: &dyn DkimKeyResolver,
     ip: IpAddr,
     domain: &str,
+    macro_context: &MacroContext,
     mechanism: &str,
     lookups: &mut usize,
 ) -> MechanismOutcome {
@@ -457,11 +729,11 @@ fn evaluate_mx_mechanism(
             "{domain} の SPF mx mechanism `{mechanism}` が不正です"
         ));
     };
-    if target.contains("%{") {
+    let Ok(target) = expand_macros(&target, macro_context, domain) else {
         return MechanismOutcome::Unknown(format!(
-            "{domain} の SPF mx mechanism `{mechanism}` は未対応のマクロを含みます"
+            "{domain} の SPF mx mechanism `{mechanism}` は未対応のマクロ形式です"
         ));
-    }
+    };
     if !consume_lookup(lookups) {
         return MechanismOutcome::Unknown("SPF DNS lookup 上限 (10) を超えました".to_string());
     }
@@ -487,6 +759,35 @@ fn evaluate_mx_mechanism(
         }
     }
     unknown.map_or(MechanismOutcome::NoMatch, MechanismOutcome::Unknown)
+}
+
+/// SPF の `exists` mechanism を評価する。展開後の名前に A レコードが
+/// 1 件でもあれば一致し、内容は比較しない。
+fn evaluate_exists_mechanism(
+    resolver: &dyn DkimKeyResolver,
+    domain: &str,
+    macro_context: &MacroContext,
+    target: &str,
+    lookups: &mut usize,
+) -> MechanismOutcome {
+    if target.is_empty() {
+        return MechanismOutcome::Unknown(format!("{domain} の SPF exists mechanism が空です"));
+    }
+    let Ok(target) = expand_macros(target, macro_context, domain) else {
+        return MechanismOutcome::Unknown(format!(
+            "{domain} の SPF exists mechanism `{target}` は未対応のマクロ形式です"
+        ));
+    };
+    if !consume_lookup(lookups) {
+        return MechanismOutcome::Unknown("SPF DNS lookup 上限 (10) を超えました".to_string());
+    }
+    match resolver.lookup_a(&normalize_domain(&target)) {
+        Ok(addresses) if !addresses.is_empty() => MechanismOutcome::Match,
+        Ok(_) | Err(crate::dkim_verify::DkimResolveError::NotFound) => MechanismOutcome::NoMatch,
+        Err(crate::dkim_verify::DkimResolveError::Temporary(detail)) => {
+            MechanismOutcome::Unknown(format!("{domain} の exists 参照に失敗しました: {detail}"))
+        }
+    }
 }
 
 /// `a[:domain][/v4cidr[//v6cidr]]` / `mx[:domain][/v4cidr[//v6cidr]]` を分解する。
@@ -926,6 +1227,61 @@ mod tests {
         let raw = message("198.51.100.10", "bounce@sender.example");
         let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
         assert_eq!(result.status, SpfVerificationStatus::Fail);
+    }
+
+    #[test]
+    fn exists_mechanism_expands_ip_macro() {
+        let mut r = resolver(&[("sender.example", "v=spf1 exists:%{i}._spf.example.net -all")]);
+        r.a.insert(
+            "192.0.2.10._spf.example.net".to_string(),
+            vec!["192.0.2.1".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "bounce@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn exists_mechanism_expands_reversed_ip_macro() {
+        let mut r = resolver(&[(
+            "sender.example",
+            "v=spf1 exists:%{ir}.%{v}._spf.example.net -all",
+        )]);
+        r.a.insert(
+            "10.2.0.192.in-addr._spf.example.net".to_string(),
+            vec!["192.0.2.1".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "bounce@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn redirect_expands_domain_digit_macro() {
+        let r = resolver(&[
+            ("mail.sender.example", "v=spf1 redirect=%{d2}"),
+            ("sender.example", "v=spf1 ip4:192.0.2.10 -all"),
+        ]);
+        let raw = message("192.0.2.10", "bounce@mail.sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn null_return_path_uses_helo_identity() {
+        let r = resolver(&[("mail.sender.example", "v=spf1 ip4:192.0.2.10 -all")]);
+        let raw = "Return-Path: <>\r\nReceived: from mail.sender.example (mail.sender.example [192.0.2.10]) by mx.recipient.example\r\nFrom: Sender <sender@sender.example>\r\n\r\nbody\r\n";
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+        assert_eq!(result.sender_domain, "mail.sender.example");
+    }
+
+    #[test]
+    fn unsupported_macro_transform_prevents_false_fail() {
+        let r = resolver(&[("sender.example", "v=spf1 exists:%{p}.example.net -all")]);
+        let raw = message("198.51.100.10", "bounce@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Neutral);
     }
 
     #[test]
