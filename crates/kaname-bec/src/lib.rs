@@ -234,6 +234,13 @@ impl Default for Thresholds {
     }
 }
 
+/// DNS 独立検証 (DKIM/SPF/DMARC) の結果セット。
+struct IndependentAuthResults {
+    dkim: Vec<dkim_verify::DkimVerification>,
+    spf: Option<spf_verify::SpfVerification>,
+    dmarc: Option<dmarc_verify::DmarcVerification>,
+}
+
 /// BEC 検出器。
 pub struct BecDetector {
     thresholds: Thresholds,
@@ -368,11 +375,11 @@ impl BecDetector {
         // --- 5e. DKIM l= タグ濫用 + リプレイ検出
         self.check_dkim(&req, &mut signals);
 
-        // --- 5f. DKIM 署名の暗号的検証 (独立検証)
-        self.check_dkim_crypto(&req, &mut signals);
-
-        // --- 5g. SPF の独立検証
-        self.check_spf_independent(&req, &mut signals);
+        // --- 5f-5h. 送信ドメイン認証の独立検証
+        let independent_auth = self.evaluate_independent_auth(&req);
+        self.check_dkim_crypto(independent_auth.as_ref(), &mut signals);
+        self.check_spf_independent(independent_auth.as_ref(), &mut signals);
+        self.check_dmarc_independent(independent_auth.as_ref(), &mut signals);
 
         // --- 6. LLM signal (the expensive one; done last)
         self.check_llm(&req, &mut signals)?;
@@ -1006,6 +1013,21 @@ impl BecDetector {
         }
     }
 
+    /// DKIM/SPF/DMARC の独立検証を 1 回だけ実行する。
+    fn evaluate_independent_auth(
+        &self,
+        req: &AssessmentRequest<'_>,
+    ) -> Option<IndependentAuthResults> {
+        let (Some(resolver), Some(raw)) = (&self.dkim_resolver, req.raw_message) else {
+            return None;
+        };
+        let resolver = resolver.as_ref();
+        let dkim = dkim_verify::verify_message(resolver, raw);
+        let spf = spf_verify::verify_message(resolver, raw, req.return_path);
+        let dmarc = dmarc_verify::verify_message(resolver, raw, &dkim, spf.as_ref());
+        Some(IndependentAuthResults { dkim, spf, dmarc })
+    }
+
     /// DKIM 署名の暗号的検証 (独立検証)。
     ///
     /// 接続先サーバの `Authentication-Results` 申告 (`req.auth`) とは
@@ -1013,11 +1035,9 @@ impl BecDetector {
     /// リゾルバ未設定・生メッセージ未提供・署名なしの場合は何もしない
     /// (既存の判定は不変)。DNS 取得不能などの「検証できない」は
     /// 中立としてシグナルを出さない。
-    fn check_dkim_crypto(&self, req: &AssessmentRequest<'_>, signals: &mut Vec<Signal>) {
-        let (Some(resolver), Some(raw)) = (&self.dkim_resolver, req.raw_message) else {
-            return;
-        };
-        let results = dkim_verify::verify_message(resolver.as_ref(), raw);
+    fn check_dkim_crypto(&self, auth: Option<&IndependentAuthResults>, signals: &mut Vec<Signal>) {
+        let Some(auth) = auth else { return };
+        let results = &auth.dkim;
         // 複数署名がある場合は最も強い事実を 1 件だけシグナル化する
         // (Fail があれば Fail、無ければ Pass)。
         if let Some(fail) = results
@@ -1063,12 +1083,12 @@ impl BecDetector {
     /// DNS TXT を本検出器自身で評価する。`a`/`mx`/マクロ等の未対応
     /// mechanism が判定を左右し得る場合は `Neutral` となり、シグナルを
     /// 出さない (分からないものを fail/pass と偽らない)。
-    fn check_spf_independent(&self, req: &AssessmentRequest<'_>, signals: &mut Vec<Signal>) {
-        let (Some(resolver), Some(raw)) = (&self.dkim_resolver, req.raw_message) else {
-            return;
-        };
-        let Some(result) = spf_verify::verify_message(resolver.as_ref(), raw, req.return_path)
-        else {
+    fn check_spf_independent(
+        &self,
+        auth: Option<&IndependentAuthResults>,
+        signals: &mut Vec<Signal>,
+    ) {
+        let Some(result) = auth.and_then(|a| a.spf.as_ref()) else {
             return;
         };
         match result.status {
@@ -1107,6 +1127,52 @@ impl BecDetector {
             }
             spf_verify::SpfVerificationStatus::Neutral
             | spf_verify::SpfVerificationStatus::None => {}
+        }
+    }
+
+    /// DMARC の独立評価。
+    ///
+    /// aligned DKIM/SPF pass の有無を独立検証結果だけから評価し、
+    /// 確定できない場合はシグナルを出さない。`p=none` の fail は
+    /// 監視ポリシーであるため弱い寄与に留める。
+    fn check_dmarc_independent(
+        &self,
+        auth: Option<&IndependentAuthResults>,
+        signals: &mut Vec<Signal>,
+    ) {
+        let Some(result) = auth.and_then(|a| a.dmarc.as_ref()) else {
+            return;
+        };
+        match result.status {
+            dmarc_verify::DmarcVerificationStatus::Fail => {
+                let contribution = match result.policy.as_str() {
+                    "reject" => 0.40,
+                    "quarantine" => 0.25,
+                    _ => 0.10,
+                };
+                signals.push(Signal {
+                    family: SignalFamily::Authentication,
+                    contribution,
+                    label: "DMARC の独立検証に失敗".to_string(),
+                    rationale: format!(
+                        "From ドメイン {} の DMARC レコード (p={}) を DNS から独立に評価した結果、aligned DKIM/SPF pass がありません ({})。",
+                        result.from_domain, result.policy, result.detail
+                    ),
+                });
+            }
+            dmarc_verify::DmarcVerificationStatus::Pass => {
+                signals.push(Signal {
+                    family: SignalFamily::Authentication,
+                    contribution: -0.03,
+                    label: "DMARC を独立に検証済み".to_string(),
+                    rationale: format!(
+                        "From ドメイン {} の DMARC ポリシー (p={}) に対し、aligned 認証 pass を独立に確認しました ({})。",
+                        result.from_domain, result.policy, result.detail
+                    ),
+                });
+            }
+            dmarc_verify::DmarcVerificationStatus::Unknown
+            | dmarc_verify::DmarcVerificationStatus::None => {}
         }
     }
 
@@ -3127,6 +3193,111 @@ mod tests {
             a.signals
         );
     }
+
+    struct AuthDnsResolver(&'static [(&'static str, &'static str)]);
+
+    impl crate::dkim_verify::DkimKeyResolver for AuthDnsResolver {
+        fn lookup_txt(
+            &self,
+            name: &str,
+        ) -> Result<Vec<String>, crate::dkim_verify::DkimResolveError> {
+            self.0
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, value)| vec![(*value).to_string()])
+                .ok_or(crate::dkim_verify::DkimResolveError::NotFound)
+        }
+    }
+
+    fn dmarc_raw_message(from_domain: &str, bounce_domain: &str, ip: &str) -> String {
+        format!(
+            "Return-Path: <bounce@{bounce_domain}>\r\nReceived: from mail.{bounce_domain} (mail.{bounce_domain} [{ip}]) by mx.recipient.example\r\nFrom: Executive <ceo@{from_domain}>\r\nSubject: Hello\r\n\r\nordinary body\r\n"
+        )
+    }
+
+    fn dmarc_req<'a>(
+        raw: &'a [u8],
+        return_path: &'a str,
+        from_header: &'a str,
+    ) -> AssessmentRequest<'a> {
+        AssessmentRequest {
+            from_header,
+            return_path: Some(return_path),
+            subject: "Hello",
+            body_text: "ordinary body",
+            auth: AuthResults {
+                spf: AuthVerdict::None,
+                dkim: AuthVerdict::None,
+                dmarc: AuthVerdict::None,
+                arc: None,
+            },
+            sender_history: None,
+            our_domain: "recipient.example",
+            known_contacts: &[],
+            extracted_urls: &[],
+            reply_to: None,
+            thread_context: None,
+            past_thread_bodies: &[],
+            dkim_signature_header: None,
+            raw_message: Some(raw),
+        }
+    }
+
+    #[test]
+    fn dmarc_independent_fail_adds_authentication_signal() {
+        let resolver = AuthDnsResolver(&[
+            ("_dmarc.example.com", "v=DMARC1; p=reject"),
+            ("other.example", "v=spf1 ip4:198.51.100.0/24 -all"),
+        ]);
+        let det = BecDetector::new(Box::new(MockLlm {
+            prob: 0.0,
+            expl: "none".into(),
+        }))
+        .with_dkim_resolver(std::sync::Arc::new(resolver));
+        let raw = dmarc_raw_message("example.com", "other.example", "198.51.100.10");
+        let a = det
+            .assess(dmarc_req(
+                raw.as_bytes(),
+                "bounce@other.example",
+                "Executive <ceo@example.com>",
+            ))
+            .expect("assess failed");
+        assert!(
+            a.signals
+                .iter()
+                .any(|s| s.label == "DMARC の独立検証に失敗" && s.contribution == 0.40),
+            "DMARC fail のシグナルが付くべき: {:?}",
+            a.signals
+        );
+    }
+
+    #[test]
+    fn dmarc_independent_pass_adds_mitigation_signal() {
+        let resolver = AuthDnsResolver(&[
+            ("_dmarc.example.com", "v=DMARC1; p=reject"),
+            ("mail.example.com", "v=spf1 ip4:192.0.2.0/24 -all"),
+        ]);
+        let det = BecDetector::new(Box::new(MockLlm {
+            prob: 0.0,
+            expl: "none".into(),
+        }))
+        .with_dkim_resolver(std::sync::Arc::new(resolver));
+        let raw = dmarc_raw_message("example.com", "mail.example.com", "192.0.2.10");
+        let a = det
+            .assess(dmarc_req(
+                raw.as_bytes(),
+                "bounce@mail.example.com",
+                "Executive <ceo@example.com>",
+            ))
+            .expect("assess failed");
+        assert!(
+            a.signals
+                .iter()
+                .any(|s| s.label == "DMARC を独立に検証済み" && s.contribution == -0.03),
+            "DMARC pass の緩和シグナルが付くべき: {:?}",
+            a.signals
+        );
+    }
 }
 
 pub mod account_diff;
@@ -3134,6 +3305,8 @@ pub mod aitm;
 pub mod dkim_check;
 /// DKIM 署名の暗号的検証 (DNS 公開鍵による独立検証)。
 pub mod dkim_verify;
+/// DMARC ポリシーの DNS レコードによる独立評価。
+pub mod dmarc_verify;
 /// Reply-To スプーフィング + 表示名詐称の検出。
 pub mod reply_to_spoof;
 /// SPF の DNS レコードによる独立検証。

@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+### Security — DMARC の独立評価 (`kaname-bec::dmarc_verify`) を追加: `_dmarc.<From ドメイン>` (なければ親ドメイン) の DNS TXT を受信側で参照し、独立検証済み SPF/DKIM と From ドメインのアライメントを評価する。`adkim`/`aspf`/`sp`/`pct` を解釈し、確定できない場合は中立に倒す。aligned pass の有無が確定した場合のみ DMARC fail/pass を BEC の認証シグナルへ配線。組織ドメイン判定は Public Suffix List を使わない近似であり、ARC の独立検証は引き続き未実装。
+
 ### Security — SPF の独立検証 (`kaname-bec::spf_verify`) を追加: 接続先サーバの `Authentication-Results` 申告に依存せず、最上位 `Received:` の接続元 IP と envelope sender ドメインの DNS TXT を受信側で評価する。`ip4`/`ip6`/`include`/`all`/`redirect` を対象とし、`a`/`mx`/`ptr`/`exists`/マクロなど判定を確定できないレコードは中立に倒す。独立 SPF fail/softfail/pass を BEC の認証シグナルへ配線 (DNS 参照は DKIM 独立検証と同じリゾルバを利用)。DMARC と ARC の独立検証は引き続き未実装。
 
 ### Added — i18n 基盤の第1段を再構築: `src/i18n/locales/{ja,en}.json` と Solid signal ベースの `t()`/ロケール判定 (保存済み設定 > OS 言語 > 英語) を追加。設定画面に表示言語切替を追加し、ナビゲーション・受信箱・メール詳細の常時表示文言・OOBV セレモニー・バックエンド返却 i18n キーを en/ja で表示できるようにした。`OpenedEmail` に `oobv_message_key` を追加し、Rust 側定型メッセージも文言ではなくキーで翻訳できるようにした (既存の `oobv_message` は後方互換で維持)。
