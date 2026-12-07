@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+### Security — SPF の独立検証 (`kaname-bec::spf_verify`) を追加: 接続先サーバの `Authentication-Results` 申告に依存せず、最上位 `Received:` の接続元 IP と envelope sender ドメインの DNS TXT を受信側で評価する。`ip4`/`ip6`/`include`/`all`/`redirect` を対象とし、`a`/`mx`/`ptr`/`exists`/マクロなど判定を確定できないレコードは中立に倒す。独立 SPF fail/softfail/pass を BEC の認証シグナルへ配線 (DNS 参照は DKIM 独立検証と同じリゾルバを利用)。DMARC と ARC の独立検証は引き続き未実装。
+
 ### Added — i18n 基盤の第1段を再構築: `src/i18n/locales/{ja,en}.json` と Solid signal ベースの `t()`/ロケール判定 (保存済み設定 > OS 言語 > 英語) を追加。設定画面に表示言語切替を追加し、ナビゲーション・受信箱・メール詳細の常時表示文言・OOBV セレモニー・バックエンド返却 i18n キーを en/ja で表示できるようにした。`OpenedEmail` に `oobv_message_key` を追加し、Rust 側定型メッセージも文言ではなくキーで翻訳できるようにした (既存の `oobv_message` は後方互換で維持)。
 
 ### Added — MLS メール方式の言語非依存仕様 (`docs/specifications/mls-mail-spec.md`) を公開: KeyPackage のメール添付往復、エンベロープ MIME (`application/mls-envelope+cbor`)、平文ペイロード規約 (`件名 ‖ 0x00 ‖ 本文`)、安全番号の導出と照合、Welcome リプレイ防止を、現行実装 (`kaname-mls` / `kaname-ui` / `kaname-render`) の実態どおりに仕様化した。あわせて README に Breeze (リアルタイム会話・通話) と Kaname (正式な文書性のある通信・メール脅威防御) の役割分担を明記。

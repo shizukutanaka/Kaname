@@ -245,9 +245,9 @@ pub struct BecDetector {
     /// `DkimReplayTracker::observe` の `&mut self` 要求を満たすには
     /// 内部可変性が必要。`Mutex` で保護する。
     dkim_replay_tracker: std::sync::Mutex<dkim_check::DkimReplayTracker>,
-    /// DKIM 署名の暗号的検証に使う DNS リゾルバ (任意)。
+    /// DKIM 署名の暗号的検証と SPF 独立評価に使う DNS TXT リゾルバ (任意)。
     ///
-    /// `None` の場合は暗号的検証を行わない (従来動作)。
+    /// `None` の場合は独立検証を行わない (従来動作)。
     /// [`BecDetector::with_dkim_resolver`] で設定する。
     dkim_resolver: Option<std::sync::Arc<dyn dkim_verify::DkimKeyResolver>>,
 }
@@ -322,11 +322,12 @@ impl BecDetector {
         }
     }
 
-    /// DKIM 署名の暗号的検証を有効化する。
+    /// DKIM 署名の暗号的検証と SPF の独立評価を有効化する。
     ///
-    /// 設定したリゾルバで DNS から公開鍵を引き、`assess()` のたびに
-    /// `AssessmentRequest.raw_message` の DKIM 署名を本検出器自身が
-    /// 検証する (接続先サーバの `Authentication-Results` 申告とは独立)。
+    /// 設定したリゾルバで DNS TXT を引き、`assess()` のたびに
+    /// `AssessmentRequest.raw_message` の DKIM 署名と SPF レコードを
+    /// 本検出器自身が検証する (接続先サーバの `Authentication-Results`
+    /// 申告とは独立)。メソッド名は後方互換のため `dkim` を残す。
     pub fn with_dkim_resolver(
         mut self,
         resolver: std::sync::Arc<dyn dkim_verify::DkimKeyResolver>,
@@ -369,6 +370,9 @@ impl BecDetector {
 
         // --- 5f. DKIM 署名の暗号的検証 (独立検証)
         self.check_dkim_crypto(&req, &mut signals);
+
+        // --- 5g. SPF の独立検証
+        self.check_spf_independent(&req, &mut signals);
 
         // --- 6. LLM signal (the expensive one; done last)
         self.check_llm(&req, &mut signals)?;
@@ -1049,6 +1053,60 @@ impl BecDetector {
                     pass.selector.as_deref().unwrap_or("不明"),
                 ),
             });
+        }
+    }
+
+    /// SPF の独立検証。
+    ///
+    /// 接続先サーバの `Authentication-Results` 申告とは独立に、最上位
+    /// `Received:` が記録した接続元 IP と envelope sender ドメインの
+    /// DNS TXT を本検出器自身で評価する。`a`/`mx`/マクロ等の未対応
+    /// mechanism が判定を左右し得る場合は `Neutral` となり、シグナルを
+    /// 出さない (分からないものを fail/pass と偽らない)。
+    fn check_spf_independent(&self, req: &AssessmentRequest<'_>, signals: &mut Vec<Signal>) {
+        let (Some(resolver), Some(raw)) = (&self.dkim_resolver, req.raw_message) else {
+            return;
+        };
+        let Some(result) = spf_verify::verify_message(resolver.as_ref(), raw, req.return_path)
+        else {
+            return;
+        };
+        match result.status {
+            spf_verify::SpfVerificationStatus::Fail => {
+                signals.push(Signal {
+                    family: SignalFamily::Authentication,
+                    contribution: 0.30,
+                    label: "SPF の独立検証に失敗".to_string(),
+                    rationale: format!(
+                        "envelope sender ドメイン {} の SPF レコードを DNS から独立に評価した結果、                         接続元 IP {} は明示的に拒否されています ({})。                         サーバ申告の認証結果ではなく本検出器自身の検証結果です。",
+                        result.sender_domain, result.source_ip, result.detail
+                    ),
+                });
+            }
+            spf_verify::SpfVerificationStatus::SoftFail => {
+                signals.push(Signal {
+                    family: SignalFamily::Authentication,
+                    contribution: 0.12,
+                    label: "SPF の独立検証が soft fail".to_string(),
+                    rationale: format!(
+                        "envelope sender ドメイン {} の SPF レコードを DNS から独立に評価した結果、                         接続元 IP {} は soft fail でした ({})。",
+                        result.sender_domain, result.source_ip, result.detail
+                    ),
+                });
+            }
+            spf_verify::SpfVerificationStatus::Pass => {
+                signals.push(Signal {
+                    family: SignalFamily::Authentication,
+                    contribution: -0.05,
+                    label: "SPF を独立に検証済み".to_string(),
+                    rationale: format!(
+                        "envelope sender ドメイン {} の SPF レコードを DNS から独立に評価し、                         接続元 IP {} が許可されていることを確認しました ({})。",
+                        result.sender_domain, result.source_ip, result.detail
+                    ),
+                });
+            }
+            spf_verify::SpfVerificationStatus::Neutral
+            | spf_verify::SpfVerificationStatus::None => {}
         }
     }
 
@@ -2982,6 +3040,93 @@ mod tests {
             a.signals
         );
     }
+
+    // ── SPF 独立検証 (spf_verify) の判定統合テスト ───────────────────
+
+    struct SpfOnlyResolver(&'static str);
+
+    impl crate::dkim_verify::DkimKeyResolver for SpfOnlyResolver {
+        fn lookup_txt(
+            &self,
+            name: &str,
+        ) -> Result<Vec<String>, crate::dkim_verify::DkimResolveError> {
+            if name == "sender.example" {
+                Ok(vec![self.0.to_string()])
+            } else {
+                Err(crate::dkim_verify::DkimResolveError::NotFound)
+            }
+        }
+    }
+
+    fn spf_raw_message(ip: &str) -> String {
+        format!(
+            "Return-Path: <bounce@sender.example>\r\nReceived: from mail.sender.example (mail.sender.example [{ip}]) by mx.recipient.example\r\nFrom: Sender <sender@sender.example>\r\nSubject: Hello\r\n\r\nordinary body\r\n"
+        )
+    }
+
+    fn spf_req<'a>(raw: &'a [u8]) -> AssessmentRequest<'a> {
+        AssessmentRequest {
+            from_header: "Sender <sender@sender.example>",
+            return_path: Some("bounce@sender.example"),
+            subject: "Hello",
+            body_text: "ordinary body",
+            auth: AuthResults {
+                spf: AuthVerdict::None,
+                dkim: AuthVerdict::None,
+                dmarc: AuthVerdict::None,
+                arc: None,
+            },
+            sender_history: None,
+            our_domain: "recipient.example",
+            known_contacts: &[],
+            extracted_urls: &[],
+            reply_to: None,
+            thread_context: None,
+            past_thread_bodies: &[],
+            dkim_signature_header: None,
+            raw_message: Some(raw),
+        }
+    }
+
+    #[test]
+    fn spf_independent_fail_adds_authentication_signal() {
+        let det = BecDetector::new(Box::new(MockLlm {
+            prob: 0.0,
+            expl: "none".into(),
+        }))
+        .with_dkim_resolver(std::sync::Arc::new(SpfOnlyResolver(
+            "v=spf1 ip4:192.0.2.0/24 -all",
+        )));
+        let raw = spf_raw_message("198.51.100.10");
+        let a = det.assess(spf_req(raw.as_bytes())).expect("assess failed");
+        assert!(
+            a.signals
+                .iter()
+                .any(|s| s.label == "SPF の独立検証に失敗" && s.contribution == 0.30),
+            "独立 SPF fail のシグナルが付くべき: {:?}",
+            a.signals
+        );
+    }
+
+    #[test]
+    fn spf_independent_pass_adds_mitigation_signal() {
+        let det = BecDetector::new(Box::new(MockLlm {
+            prob: 0.0,
+            expl: "none".into(),
+        }))
+        .with_dkim_resolver(std::sync::Arc::new(SpfOnlyResolver(
+            "v=spf1 ip4:192.0.2.0/24 -all",
+        )));
+        let raw = spf_raw_message("192.0.2.10");
+        let a = det.assess(spf_req(raw.as_bytes())).expect("assess failed");
+        assert!(
+            a.signals
+                .iter()
+                .any(|s| s.label == "SPF を独立に検証済み" && s.contribution == -0.05),
+            "独立 SPF pass の緩和シグナルが付くべき: {:?}",
+            a.signals
+        );
+    }
 }
 
 pub mod account_diff;
@@ -2991,3 +3136,5 @@ pub mod dkim_check;
 pub mod dkim_verify;
 /// Reply-To スプーフィング + 表示名詐称の検出。
 pub mod reply_to_spoof;
+/// SPF の DNS レコードによる独立検証。
+pub mod spf_verify;
