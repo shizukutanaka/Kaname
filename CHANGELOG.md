@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+### Security — SPF `%{p}` マクロの forward-confirmed 展開を追加: `kaname-bec::spf_verify` が PTR 参照後に A/AAAA で接続元 IP へ戻ることを確認した逆引き名だけを `%{p}` に展開する。確認できない場合は誤った pass/fail を出さず中立扱い。
+
 ### Security — SPF `ptr` mechanism の forward-confirmed 評価を追加: `kaname-bec::spf_verify` が PTR 参照後に A/AAAA で接続元 IP へ戻ることを確認した名前だけを `ptr` mechanism の一致として扱う。PTR 依存マクロ `%{p}` は引き続き未対応で中立扱い。
 
 ### Security — SPF マクロ展開と `exists` mechanism の独立評価を追加: `kaname-bec::spf_verify` が RFC 7208 の基本マクロ・桁数/逆順/区切り transformer を展開し、`exists` target の A レコード有無を受信側で判定する。null reverse-path は HELO identity (`postmaster@<helo>`) として評価する。PTR 検証が必要な `%{p}`、`exp` 専用マクロ、`ptr` mechanism は引き続き未対応で中立扱い。

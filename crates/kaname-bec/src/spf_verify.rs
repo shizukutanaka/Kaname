@@ -12,7 +12,7 @@
 //! 新規依存を増やさず標準ライブラリのみで実装するため、対応する mechanism は
 //! `ip4` / `ip6` / `a` / `mx` / `exists` / `ptr` / `include` / `all` / `redirect` と、
 //! 基本マクロ・transformer の展開に限る。
-//! `%{p}` など未対応形式のマクロ (`%{...}`) を含むレコードは、それらが判定を
+//! `exp` 専用マクロなど未対応形式 (`%{...}`) を含むレコードは、それらが判定を
 //! 左右し得る場合に限り `Neutral` を返す。すなわち「分からないものを
 //! pass/fail と偽らない」ことを優先し、決定的に分かる場合だけシグナル化する。
 //!
@@ -261,9 +261,14 @@ fn extract_helo_domain(received: &str) -> Option<String> {
 }
 
 /// SPF マクロ (`%{...}`) を RFC 7208 §7.2/§7.3 に従って展開する。
-/// `%{p}` (PTR 検証が必要) と `exp` 専用の c/r/t は未対応とし、
-/// 呼び出し側で中立に倒す。
-fn expand_macros(input: &str, context: &MacroContext, current_domain: &str) -> Result<String, ()> {
+/// `%{p}` は forward-confirmed な逆引き名のみに展開し、
+/// `exp` 専用の c/r/t は未対応として呼び出し側で中立に倒す。
+fn expand_macros(
+    input: &str,
+    context: &MacroContext,
+    current_domain: &str,
+    resolver: &dyn DkimKeyResolver,
+) -> Result<String, ()> {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut pos = 0usize;
@@ -297,7 +302,7 @@ fn expand_macros(input: &str, context: &MacroContext, current_domain: &str) -> R
         };
         let end = pos + 2 + end_offset;
         let spec = &input[pos + 2..end];
-        let replacement = expand_macro_spec(spec, context, current_domain)?;
+        let replacement = expand_macro_spec(spec, context, current_domain, resolver)?;
         out.push_str(&replacement);
         pos = end + 1;
     }
@@ -308,6 +313,7 @@ fn expand_macro_spec(
     spec: &str,
     context: &MacroContext,
     current_domain: &str,
+    resolver: &dyn DkimKeyResolver,
 ) -> Result<String, ()> {
     let Some(letter) = spec.as_bytes().first().copied() else {
         return Err(());
@@ -317,7 +323,7 @@ fn expand_macro_spec(
     }
     let uppercase = letter.is_ascii_uppercase();
     let lower = letter.to_ascii_lowercase();
-    if matches!(lower, b'p' | b'c' | b'r' | b't') {
+    if matches!(lower, b'c' | b'r' | b't') {
         return Err(());
     }
     let raw = match lower {
@@ -334,6 +340,7 @@ fn expand_macro_spec(
             IpAddr::V6(_) => "ip6".to_string(),
         },
         b'h' => context.helo.clone().ok_or(())?,
+        b'p' => first_validated_ptr_domain(resolver, context.ip).ok_or(())?,
         _ => return Err(()),
     };
 
@@ -563,7 +570,7 @@ fn evaluate_record(
                     format!("{domain} の include target が空です"),
                 );
             }
-            let Ok(expanded_target) = expand_macros(target, macro_context, domain) else {
+            let Ok(expanded_target) = expand_macros(target, macro_context, domain, resolver) else {
                 return (
                     SpfVerificationStatus::Neutral,
                     format!("{domain} の include target `{target}` は未対応のマクロ形式です"),
@@ -673,7 +680,7 @@ fn evaluate_record(
                 format!("{domain} の redirect が空です"),
             );
         }
-        let Ok(expanded_target) = expand_macros(&target, macro_context, domain) else {
+        let Ok(expanded_target) = expand_macros(&target, macro_context, domain, resolver) else {
             return (
                 SpfVerificationStatus::Neutral,
                 format!("{domain} の redirect が未対応のマクロ形式です"),
@@ -717,7 +724,7 @@ fn evaluate_a_mechanism(
             "{domain} の SPF a mechanism `{mechanism}` が不正です"
         ));
     };
-    let Ok(target) = expand_macros(&target, macro_context, domain) else {
+    let Ok(target) = expand_macros(&target, macro_context, domain, resolver) else {
         return MechanismOutcome::Unknown(format!(
             "{domain} の SPF a mechanism `{mechanism}` は未対応のマクロ形式です"
         ));
@@ -743,7 +750,7 @@ fn evaluate_mx_mechanism(
             "{domain} の SPF mx mechanism `{mechanism}` が不正です"
         ));
     };
-    let Ok(target) = expand_macros(&target, macro_context, domain) else {
+    let Ok(target) = expand_macros(&target, macro_context, domain, resolver) else {
         return MechanismOutcome::Unknown(format!(
             "{domain} の SPF mx mechanism `{mechanism}` は未対応のマクロ形式です"
         ));
@@ -787,7 +794,7 @@ fn evaluate_exists_mechanism(
     if target.is_empty() {
         return MechanismOutcome::Unknown(format!("{domain} の SPF exists mechanism が空です"));
     }
-    let Ok(target) = expand_macros(target, macro_context, domain) else {
+    let Ok(target) = expand_macros(target, macro_context, domain, resolver) else {
         return MechanismOutcome::Unknown(format!(
             "{domain} の SPF exists mechanism `{target}` は未対応のマクロ形式です"
         ));
@@ -802,6 +809,31 @@ fn evaluate_exists_mechanism(
             MechanismOutcome::Unknown(format!("{domain} の exists 参照に失敗しました: {detail}"))
         }
     }
+}
+
+/// `%{p}` 用に、forward-confirmed な逆引き名を1つ返す。
+fn first_validated_ptr_domain(resolver: &dyn DkimKeyResolver, ip: IpAddr) -> Option<String> {
+    let names = resolver.lookup_ptr(&reverse_dns_name(ip)).ok()?;
+    for name in names.iter().take(10) {
+        let name = normalize_domain(name);
+        if name.is_empty() {
+            continue;
+        }
+        let confirmed = match ip {
+            IpAddr::V4(connecting) => resolver
+                .lookup_a(&name)
+                .map(|addresses| addresses.contains(&connecting))
+                .unwrap_or(false),
+            IpAddr::V6(connecting) => resolver
+                .lookup_aaaa(&name)
+                .map(|addresses| addresses.contains(&connecting))
+                .unwrap_or(false),
+        };
+        if confirmed {
+            return Some(name);
+        }
+    }
+    None
 }
 
 /// SPF の `ptr` mechanism を評価する。逆引き名そのものではなく、
@@ -825,7 +857,7 @@ fn evaluate_ptr_mechanism(
     if target.is_empty() {
         return MechanismOutcome::Unknown(format!("{domain} の SPF ptr mechanism が不正です"));
     }
-    let Ok(target) = expand_macros(&target, macro_context, domain) else {
+    let Ok(target) = expand_macros(&target, macro_context, domain, resolver) else {
         return MechanismOutcome::Unknown(format!(
             "{domain} の SPF ptr mechanism `{mechanism}` は未対応のマクロ形式です"
         ));
@@ -1451,8 +1483,28 @@ mod tests {
     }
 
     #[test]
+    fn p_macro_uses_forward_confirmed_ptr_name() {
+        let mut r = resolver(&[("sender.example", "v=spf1 exists:%{p}.example.net -all")]);
+        r.ptr.insert(
+            "10.2.0.192.in-addr.arpa".to_string(),
+            vec!["host.sender.example".to_string()],
+        );
+        r.a.insert(
+            "host.sender.example".to_string(),
+            vec!["192.0.2.10".parse().expect("ip")],
+        );
+        r.a.insert(
+            "host.sender.example.example.net".to_string(),
+            vec!["192.0.2.1".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "bounce@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
     fn unsupported_macro_transform_prevents_false_fail() {
-        let r = resolver(&[("sender.example", "v=spf1 exists:%{p}.example.net -all")]);
+        let r = resolver(&[("sender.example", "v=spf1 exists:%{c}.example.net -all")]);
         let raw = message("198.51.100.10", "bounce@sender.example");
         let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
         assert_eq!(result.status, SpfVerificationStatus::Neutral);
