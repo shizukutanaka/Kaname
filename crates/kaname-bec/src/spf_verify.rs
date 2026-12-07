@@ -469,7 +469,11 @@ fn evaluate_domain(
     let spf_records: Vec<&str> = records
         .iter()
         .map(String::as_str)
-        .filter(|r| r.trim_start().len() >= 6 && r.trim_start()[..6].eq_ignore_ascii_case("v=spf1"))
+        .filter(|r| {
+            r.trim_start()
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("v=spf1"))
+        })
         .collect();
     let result = match spf_records.as_slice() {
         [] => (
@@ -1516,5 +1520,13 @@ mod tests {
             "from mail.example.com (mail.example.com [192.0.2.44]) by mx.example.net with ESMTPS",
         );
         assert_eq!(ip, Some("192.0.2.44".parse().expect("ip")));
+    }
+
+    #[test]
+    fn multibyte_prefix_does_not_panic_and_is_not_spf() {
+        let r = resolver(&[("sender.example", "あaあ v=spf1 -all")]);
+        let raw = message("192.0.2.10", "bounce@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::None);
     }
 }
