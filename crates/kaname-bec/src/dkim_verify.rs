@@ -162,11 +162,16 @@ pub(crate) fn verify_signatures_named(
 ) -> Vec<DkimVerification> {
     let (head, body) = split_message(raw_message);
     let headers = parse_headers(head);
+    let max_signatures = if header_name == "arc-message-signature" {
+        50 // RFC 8617 §5.2 の ARC set 上限
+    } else {
+        MAX_SIGNATURES
+    };
     let mut results = Vec::new();
     for (idx, header) in headers.iter().enumerate() {
         if header.name_lower == header_name {
             results.push(verify_one(resolver, &headers, idx, body));
-            if results.len() >= MAX_SIGNATURES {
+            if results.len() >= max_signatures {
                 break;
             }
         }
@@ -175,13 +180,20 @@ pub(crate) fn verify_signatures_named(
 }
 
 /// 生メッセージをヘッダブロックと本文に分ける。
-fn split_message(raw: &[u8]) -> (&[u8], &[u8]) {
-    if let Some(pos) = find_subslice(raw, b"\r\n\r\n") {
-        (&raw[..pos], &raw[pos + 4..])
-    } else if let Some(pos) = find_subslice(raw, b"\n\n") {
-        (&raw[..pos], &raw[pos + 2..])
-    } else {
-        (raw, &[])
+pub(crate) fn split_message(raw: &[u8]) -> (&[u8], &[u8]) {
+    let crlf_boundary = find_subslice(raw, b"\r\n\r\n").map(|pos| (pos, 4));
+    let lf_boundary = find_subslice(raw, b"\n\n").map(|pos| (pos, 2));
+    match (crlf_boundary, lf_boundary) {
+        (Some((crlf_pos, crlf_len)), Some((lf_pos, lf_len))) => {
+            let (pos, len) = if crlf_pos <= lf_pos {
+                (crlf_pos, crlf_len)
+            } else {
+                (lf_pos, lf_len)
+            };
+            (&raw[..pos], &raw[pos + len..])
+        }
+        (Some((pos, len)), None) | (None, Some((pos, len))) => (&raw[..pos], &raw[pos + len..]),
+        (None, None) => (raw, &[]),
     }
 }
 
@@ -345,7 +357,7 @@ enum SigParse {
     Neutral(String),
 }
 
-fn parse_signature(value: &str) -> SigParse {
+fn parse_signature(value: &str, arc_instance_tag: bool) -> SigParse {
     let tags = parse_tag_list(value);
     if let Some(v) = tag(&tags, "v") {
         if v != "1" {
@@ -430,10 +442,16 @@ fn parse_signature(value: &str) -> SigParse {
         Ok(v) => v,
         Err(e) => return SigParse::Fail(e),
     };
-    // i= のドメイン部 (RFC 6376 §3.5: i= は [local "@"] domain の形)
-    let identity = tag(&tags, "i")
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("@{domain}"));
+    // i= のドメイン部 (RFC 6376 §3.5: i= は [local "@"] domain の形)。
+    // ARC-Message-Signature では i= が DKIM の AUID ではなく ARC instance
+    // 番号なので、ここでは AUID として解釈しない (RFC 8617 §4.1.2)。
+    let identity = if arc_instance_tag {
+        format!("@{domain}")
+    } else {
+        tag(&tags, "i")
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("@{domain}"))
+    };
     let identity_domain = identity
         .rsplit('@')
         .next()
@@ -861,7 +879,8 @@ fn verify_one(
     let neutral = |detail: String| {
         DkimVerification::with_status(DkimVerificationStatus::Neutral, None, None, detail)
     };
-    let sig = match parse_signature(&header_value(&headers[sig_idx].raw)) {
+    let arc_instance_tag = headers[sig_idx].name_lower == "arc-message-signature";
+    let sig = match parse_signature(&header_value(&headers[sig_idx].raw), arc_instance_tag) {
         SigParse::Ok(sig) => *sig,
         SigParse::Fail(detail) => {
             return DkimVerification::with_status(DkimVerificationStatus::Fail, None, None, detail);

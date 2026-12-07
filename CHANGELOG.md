@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+### Security — ARC の AMS 検証を RFC 8617 の連鎖評価に修正: `ARC-Message-Signature` の `i=` を DKIM AUID ではなく ARC instance 番号として扱い、連鎖有効性には最大 instance の AMS だけを必須検証する。転送で壊れた古い AMS は連鎖全体を fail にせず、LF-only メールでは最初の CRLFCRLF/LFLF の早い方を本文境界として扱う。
+
 ### Security — ARC の構造と `ARC-Message-Signature` の独立検証を追加: `kaname-bec::arc_verify` が ARC set の連番・3種ヘッダ構成・AMS の DKIM 互換署名を検証し、構造不正や AMS fail を認証リスクとして扱う。`ARC-Seal` 連鎖は未検証のため、AMS pass を信頼緩和には使わない。
 
 ### Security — SPF `%{p}` マクロの forward-confirmed 展開を追加: `kaname-bec::spf_verify` が PTR 参照後に A/AAAA で接続元 IP へ戻ることを確認した逆引き名だけを `%{p}` に展開する。確認できない場合は誤った pass/fail を出さず中立扱い。
