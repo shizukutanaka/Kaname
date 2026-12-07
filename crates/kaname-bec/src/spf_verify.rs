@@ -10,7 +10,7 @@
 //! # 対応範囲
 //!
 //! 新規依存を増やさず標準ライブラリのみで実装するため、対応する mechanism は
-//! `ip4` / `ip6` / `include` / `all` / `redirect` に限る。`a` / `mx` /
+//! `ip4` / `ip6` / `a` / `mx` / `include` / `all` / `redirect` に限る。
 //! `ptr` / `exists` やマクロ (`%{...}`) を含むレコードは、それらが判定を
 //! 左右し得る場合に限り `Neutral` を返す。すなわち「分からないものを
 //! pass/fail と偽らない」ことを優先し、決定的に分かる場合だけシグナル化する。
@@ -20,7 +20,7 @@
 use crate::dkim_verify::DkimKeyResolver;
 use std::net::IpAddr;
 
-/// SPF 評価の DNS lookup 上限 (RFC 7208 §4.6.4 の 10 回制限)。
+/// SPF 評価で DNS lookup を起こす mechanism/modifier の上限 (RFC 7208 §4.6.4 の 10 回制限)。
 const MAX_DNS_LOOKUPS: usize = 10;
 /// include / redirect の再帰上限。
 const MAX_DEPTH: usize = 10;
@@ -211,7 +211,7 @@ fn evaluate_domain(
             "SPF include/redirect の深さ上限を超えました".to_string(),
         );
     }
-    if *lookups >= MAX_DNS_LOOKUPS {
+    if depth > 0 && !consume_lookup(lookups) {
         return (
             SpfVerificationStatus::Neutral,
             "SPF DNS lookup 上限 (10) を超えました".to_string(),
@@ -225,7 +225,6 @@ fn evaluate_domain(
         );
     }
     visited.push(domain.clone());
-    *lookups += 1;
 
     let records = match resolver.lookup_txt(&domain) {
         Ok(records) => records,
@@ -358,8 +357,37 @@ fn evaluate_record(
             continue;
         }
 
-        // a/mx/ptr/exists は A/MX 等の TXT 以外の参照や追加仕様が必要。
-        // マクロも未対応。未対応 mechanism は一致するかもしれず、一致すれば
+        if mechanism == "a" || mechanism.starts_with("a:") || mechanism.starts_with("a/") {
+            match evaluate_a_mechanism(resolver, ip, domain, mechanism, lookups) {
+                MechanismOutcome::Match => {
+                    return (
+                        status_for_qualifier(qualifier),
+                        format!("{domain} の `{term}` に一致しました"),
+                    );
+                }
+                MechanismOutcome::NoMatch => continue,
+                MechanismOutcome::Unknown(detail) => {
+                    return (SpfVerificationStatus::Neutral, detail);
+                }
+            }
+        }
+        if mechanism == "mx" || mechanism.starts_with("mx:") || mechanism.starts_with("mx/") {
+            match evaluate_mx_mechanism(resolver, ip, domain, mechanism, lookups) {
+                MechanismOutcome::Match => {
+                    return (
+                        status_for_qualifier(qualifier),
+                        format!("{domain} の `{term}` に一致しました"),
+                    );
+                }
+                MechanismOutcome::NoMatch => continue,
+                MechanismOutcome::Unknown(detail) => {
+                    return (SpfVerificationStatus::Neutral, detail);
+                }
+            }
+        }
+
+        // ptr/exists は追加仕様が必要。マクロも未対応。未対応 mechanism は一致する
+        // かもしれず、一致すれば
         // 後続 mechanism は評価されない。したがって後続の -all を確定結果に
         // 使わず、この時点で中立に倒す (先に確定した supported match は有効)。
         return (
@@ -381,6 +409,228 @@ fn evaluate_record(
         SpfVerificationStatus::Neutral,
         format!("{domain} の SPF レコードは明示的な判定を返しませんでした"),
     )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MechanismOutcome {
+    Match,
+    NoMatch,
+    Unknown(String),
+}
+
+/// SPF の `a` mechanism を評価する。対象ホストの A/AAAA のいずれかが
+/// 接続元 IP と一致すれば一致。CIDR があれば network 側として比較する。
+fn evaluate_a_mechanism(
+    resolver: &dyn DkimKeyResolver,
+    ip: IpAddr,
+    domain: &str,
+    mechanism: &str,
+    lookups: &mut usize,
+) -> MechanismOutcome {
+    let Some((target, v4_prefix, v6_prefix)) = parse_host_mechanism(mechanism, "a", domain) else {
+        return MechanismOutcome::Unknown(format!(
+            "{domain} の SPF a mechanism `{mechanism}` が不正です"
+        ));
+    };
+    if target.contains("%{") {
+        return MechanismOutcome::Unknown(format!(
+            "{domain} の SPF a mechanism `{mechanism}` は未対応のマクロを含みます"
+        ));
+    }
+    if !consume_lookup(lookups) {
+        return MechanismOutcome::Unknown("SPF DNS lookup 上限 (10) を超えました".to_string());
+    }
+    lookup_address_match(resolver, ip, domain, &target, v4_prefix, v6_prefix)
+}
+
+/// SPF の `mx` mechanism を評価する。MX exchange の A/AAAA を辿り、
+/// 接続元 IP と一致するものがあれば一致。exchange は最大 10 件まで見る。
+fn evaluate_mx_mechanism(
+    resolver: &dyn DkimKeyResolver,
+    ip: IpAddr,
+    domain: &str,
+    mechanism: &str,
+    lookups: &mut usize,
+) -> MechanismOutcome {
+    let Some((target, v4_prefix, v6_prefix)) = parse_host_mechanism(mechanism, "mx", domain) else {
+        return MechanismOutcome::Unknown(format!(
+            "{domain} の SPF mx mechanism `{mechanism}` が不正です"
+        ));
+    };
+    if target.contains("%{") {
+        return MechanismOutcome::Unknown(format!(
+            "{domain} の SPF mx mechanism `{mechanism}` は未対応のマクロを含みます"
+        ));
+    }
+    if !consume_lookup(lookups) {
+        return MechanismOutcome::Unknown("SPF DNS lookup 上限 (10) を超えました".to_string());
+    }
+    let exchanges = match resolver.lookup_mx(&target) {
+        Ok(exchanges) => exchanges,
+        Err(crate::dkim_verify::DkimResolveError::NotFound) => return MechanismOutcome::NoMatch,
+        Err(crate::dkim_verify::DkimResolveError::Temporary(detail)) => {
+            return MechanismOutcome::Unknown(format!(
+                "{domain} の MX 参照に失敗しました: {detail}"
+            ));
+        }
+    };
+    let mut unknown = None;
+    for exchange in exchanges.iter().take(10) {
+        let exchange = normalize_domain(exchange);
+        if exchange.is_empty() {
+            continue;
+        }
+        match lookup_address_match(resolver, ip, domain, &exchange, v4_prefix, v6_prefix) {
+            MechanismOutcome::Match => return MechanismOutcome::Match,
+            MechanismOutcome::NoMatch => {}
+            MechanismOutcome::Unknown(detail) => unknown = Some(detail),
+        }
+    }
+    unknown.map_or(MechanismOutcome::NoMatch, MechanismOutcome::Unknown)
+}
+
+/// `a[:domain][/v4cidr[//v6cidr]]` / `mx[:domain][/v4cidr[//v6cidr]]` を分解する。
+fn parse_host_mechanism(
+    mechanism: &str,
+    kind: &str,
+    default_domain: &str,
+) -> Option<(String, Option<u32>, Option<u32>)> {
+    let rest = if mechanism == kind {
+        ""
+    } else if let Some(rest) = mechanism
+        .strip_prefix(kind)
+        .and_then(|r| r.strip_prefix(':'))
+    {
+        rest
+    } else if let Some(rest) = mechanism
+        .strip_prefix(kind)
+        .and_then(|r| r.strip_prefix('/'))
+    {
+        // `a/24` は target 省略 + CIDR。
+        rest
+    } else {
+        return None;
+    };
+
+    let (host, cidr) = if mechanism.starts_with(&format!("{kind}/")) {
+        // strip_prefix('/') 済みの rest は cidr 本体。
+        ("", Some(rest))
+    } else if let Some((host, cidr)) = rest.split_once('/') {
+        (host, Some(cidr))
+    } else {
+        (rest, None)
+    };
+    let host = if host.is_empty() {
+        default_domain.to_string()
+    } else {
+        normalize_domain(host)
+    };
+    if host.is_empty() {
+        return None;
+    }
+
+    let (v4_cidr, v6_cidr) = match cidr {
+        None => (None, None),
+        Some(cidr) => {
+            if let Some(v6_only) = cidr.strip_prefix('/') {
+                (None, Some(v6_only))
+            } else if let Some((v4, v6)) = cidr.split_once("//") {
+                (Some(v4), Some(v6))
+            } else {
+                (Some(cidr), None)
+            }
+        }
+    };
+    let parse_cidr = |value: Option<&str>, max: u32| -> Option<Option<u32>> {
+        match value {
+            None => Some(None),
+            Some("") => None,
+            Some(value) => value
+                .parse::<u32>()
+                .ok()
+                .filter(|prefix| *prefix <= max)
+                .map(Some),
+        }
+    };
+    let v4_prefix = parse_cidr(v4_cidr, 32)?;
+    let v6_prefix = parse_cidr(v6_cidr, 128)?;
+    Some((host, v4_prefix, v6_prefix))
+}
+
+fn consume_lookup(lookups: &mut usize) -> bool {
+    if *lookups >= MAX_DNS_LOOKUPS {
+        return false;
+    }
+    *lookups += 1;
+    true
+}
+
+fn lookup_address_match(
+    resolver: &dyn DkimKeyResolver,
+    ip: IpAddr,
+    domain: &str,
+    host: &str,
+    v4_prefix: Option<u32>,
+    v6_prefix: Option<u32>,
+) -> MechanismOutcome {
+    match ip {
+        IpAddr::V4(connecting) => match resolver.lookup_a(host) {
+            Ok(addresses) => {
+                if addresses.iter().any(|address| {
+                    ipv4_matches_prefix(connecting, *address, v4_prefix.unwrap_or(32))
+                }) {
+                    MechanismOutcome::Match
+                } else {
+                    MechanismOutcome::NoMatch
+                }
+            }
+            Err(crate::dkim_verify::DkimResolveError::NotFound) => MechanismOutcome::NoMatch,
+            Err(crate::dkim_verify::DkimResolveError::Temporary(detail)) => {
+                MechanismOutcome::Unknown(format!("{domain} の A 参照に失敗しました: {detail}"))
+            }
+        },
+        IpAddr::V6(connecting) => match resolver.lookup_aaaa(host) {
+            Ok(addresses) => {
+                if addresses.iter().any(|address| {
+                    ipv6_matches_prefix(connecting, *address, v6_prefix.unwrap_or(128))
+                }) {
+                    MechanismOutcome::Match
+                } else {
+                    MechanismOutcome::NoMatch
+                }
+            }
+            Err(crate::dkim_verify::DkimResolveError::NotFound) => MechanismOutcome::NoMatch,
+            Err(crate::dkim_verify::DkimResolveError::Temporary(detail)) => {
+                MechanismOutcome::Unknown(format!("{domain} の AAAA 参照に失敗しました: {detail}"))
+            }
+        },
+    }
+}
+
+fn ipv4_matches_prefix(ip: std::net::Ipv4Addr, network: std::net::Ipv4Addr, prefix: u32) -> bool {
+    if prefix > 32 {
+        return false;
+    }
+    let shift = 32 - prefix;
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX.checked_shl(shift).unwrap_or(0)
+    };
+    (u32::from(ip) & mask) == (u32::from(network) & mask)
+}
+
+fn ipv6_matches_prefix(ip: std::net::Ipv6Addr, network: std::net::Ipv6Addr, prefix: u32) -> bool {
+    if prefix > 128 {
+        return false;
+    }
+    let shift = 128 - prefix;
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u128::MAX.checked_shl(shift).unwrap_or(0)
+    };
+    (u128::from(ip) & mask) == (u128::from(network) & mask)
 }
 
 fn split_qualifier(mechanism: &str) -> (char, &str) {
@@ -462,11 +712,35 @@ mod tests {
 
     struct MockResolver {
         txt: HashMap<String, Vec<String>>,
+        a: HashMap<String, Vec<std::net::Ipv4Addr>>,
+        aaaa: HashMap<String, Vec<std::net::Ipv6Addr>>,
+        mx: HashMap<String, Vec<String>>,
     }
 
     impl DkimKeyResolver for MockResolver {
         fn lookup_txt(&self, name: &str) -> Result<Vec<String>, DkimResolveError> {
             self.txt
+                .get(&normalize_domain(name))
+                .cloned()
+                .ok_or(DkimResolveError::NotFound)
+        }
+
+        fn lookup_a(&self, name: &str) -> Result<Vec<std::net::Ipv4Addr>, DkimResolveError> {
+            self.a
+                .get(&normalize_domain(name))
+                .cloned()
+                .ok_or(DkimResolveError::NotFound)
+        }
+
+        fn lookup_aaaa(&self, name: &str) -> Result<Vec<std::net::Ipv6Addr>, DkimResolveError> {
+            self.aaaa
+                .get(&normalize_domain(name))
+                .cloned()
+                .ok_or(DkimResolveError::NotFound)
+        }
+
+        fn lookup_mx(&self, name: &str) -> Result<Vec<String>, DkimResolveError> {
+            self.mx
                 .get(&normalize_domain(name))
                 .cloned()
                 .ok_or(DkimResolveError::NotFound)
@@ -479,6 +753,9 @@ mod tests {
                 .iter()
                 .map(|(name, value)| (normalize_domain(name), vec![(*value).to_string()]))
                 .collect(),
+            a: HashMap::new(),
+            aaaa: HashMap::new(),
+            mx: HashMap::new(),
         }
     }
 
@@ -517,9 +794,9 @@ mod tests {
 
     #[test]
     fn unsupported_mechanism_prevents_false_fail() {
-        // `a` が一致するかもしれないため、未対応だからといって後続の -all で
+        // `ptr` が一致するかもしれないため、未対応だからといって後続の -all で
         // 確定 fail にしてはいけない。
-        let r = resolver(&[("sender.example", "v=spf1 a -all")]);
+        let r = resolver(&[("sender.example", "v=spf1 ptr -all")]);
         let raw = message("198.51.100.10", "bounce@sender.example");
         let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
         assert_eq!(result.status, SpfVerificationStatus::Neutral);
@@ -569,6 +846,86 @@ mod tests {
         let raw = message("198.51.100.10", "bounce@a.example");
         let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
         assert_eq!(result.status, SpfVerificationStatus::Neutral);
+    }
+
+    #[test]
+    fn a_mechanism_passes_when_domain_a_matches() {
+        let mut r = resolver(&[("sender.example", "v=spf1 a -all")]);
+        r.a.insert(
+            "sender.example".to_string(),
+            vec!["192.0.2.10".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "bounce@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn a_mechanism_nonmatch_reaches_fail() {
+        let mut r = resolver(&[("sender.example", "v=spf1 a -all")]);
+        r.a.insert(
+            "sender.example".to_string(),
+            vec!["192.0.2.10".parse().expect("ip")],
+        );
+        let raw = message("198.51.100.10", "bounce@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Fail);
+    }
+
+    #[test]
+    fn a_mechanism_honors_v4_cidr() {
+        let mut r = resolver(&[("sender.example", "v=spf1 a/24 -all")]);
+        r.a.insert(
+            "sender.example".to_string(),
+            vec!["192.0.2.1".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.99", "bounce@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn a_mechanism_honors_ipv6_only_cidr() {
+        let mut r = resolver(&[("sender.example", "v=spf1 a//64 -all")]);
+        r.aaaa.insert(
+            "sender.example".to_string(),
+            vec!["2001:db8::1".parse().expect("ip")],
+        );
+        let raw = message("2001:db8::99", "bounce@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn mx_mechanism_passes_through_exchange_a_record() {
+        let mut r = resolver(&[("sender.example", "v=spf1 mx -all")]);
+        r.mx.insert(
+            "sender.example".to_string(),
+            vec!["mail.sender.example".to_string()],
+        );
+        r.a.insert(
+            "mail.sender.example".to_string(),
+            vec!["192.0.2.10".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "bounce@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn mx_mechanism_nonmatch_reaches_fail() {
+        let mut r = resolver(&[("sender.example", "v=spf1 mx -all")]);
+        r.mx.insert(
+            "sender.example".to_string(),
+            vec!["mail.sender.example".to_string()],
+        );
+        r.a.insert(
+            "mail.sender.example".to_string(),
+            vec!["192.0.2.10".parse().expect("ip")],
+        );
+        let raw = message("198.51.100.10", "bounce@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Fail);
     }
 
     #[test]
