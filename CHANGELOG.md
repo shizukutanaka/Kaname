@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+### Security — SPF マクロ展開と `exists` mechanism の独立評価を追加: `kaname-bec::spf_verify` が RFC 7208 の基本マクロ・桁数/逆順/区切り transformer を展開し、`exists` target の A レコード有無を受信側で判定する。null reverse-path は HELO identity (`postmaster@<helo>`) として評価する。PTR 検証が必要な `%{p}`、`exp` 専用マクロ、`ptr` mechanism は引き続き未対応で中立扱い。
+
 ### Security — SPF `a`/`mx` mechanism の独立 DNS 評価を追加: `kaname-bec::spf_verify` が対象ドメインの A/AAAA/MX レコードを辿り、`a`/`mx` mechanism と IPv4/IPv6 CIDR を評価する。これらを含む一般的な SPF レコードを中立のまま保留せず、確定できる pass/fail だけを認証シグナルへ反映する。`ptr`/`exists`/マクロは引き続き未対応で中立扱い。
 
 ### Security — DMARC の独立評価 (`kaname-bec::dmarc_verify`) を追加: `_dmarc.<From ドメイン>` (なければ親ドメイン) の DNS TXT を受信側で参照し、独立検証済み SPF/DKIM と From ドメインのアライメントを評価する。`adkim`/`aspf`/`sp`/`pct` を解釈し、確定できない場合は中立に倒す。aligned pass の有無が確定した場合のみ DMARC fail/pass を BEC の認証シグナルへ配線。組織ドメイン判定は Public Suffix List を使わない近似であり、ARC の独立検証は引き続き未実装。
