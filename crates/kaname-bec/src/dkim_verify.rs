@@ -148,11 +148,23 @@ impl DkimVerification {
 /// 場合は出現順に最大 [`MAX_SIGNATURES`] 件まで検証する。
 #[must_use]
 pub fn verify_message(resolver: &dyn DkimKeyResolver, raw_message: &[u8]) -> Vec<DkimVerification> {
+    verify_signatures_named(resolver, raw_message, "dkim-signature")
+}
+
+/// DKIM と同じ署名形式を持つヘッダ (`ARC-Message-Signature` など) を検証する。
+///
+/// 署名ヘッダ自体の canonicalization には生ヘッダ名を使う必要があるため、
+/// ヘッダ名を置換したメッセージを組み立てず、生ヘッダ列の index から検証する。
+pub(crate) fn verify_signatures_named(
+    resolver: &dyn DkimKeyResolver,
+    raw_message: &[u8],
+    header_name: &str,
+) -> Vec<DkimVerification> {
     let (head, body) = split_message(raw_message);
     let headers = parse_headers(head);
     let mut results = Vec::new();
     for (idx, header) in headers.iter().enumerate() {
-        if header.name_lower == "dkim-signature" {
+        if header.name_lower == header_name {
             results.push(verify_one(resolver, &headers, idx, body));
             if results.len() >= MAX_SIGNATURES {
                 break;

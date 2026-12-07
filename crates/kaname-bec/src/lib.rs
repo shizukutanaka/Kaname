@@ -234,11 +234,12 @@ impl Default for Thresholds {
     }
 }
 
-/// DNS 独立検証 (DKIM/SPF/DMARC) の結果セット。
+/// DNS 独立検証 (DKIM/SPF/DMARC/ARC) の結果セット。
 struct IndependentAuthResults {
     dkim: Vec<dkim_verify::DkimVerification>,
     spf: Option<spf_verify::SpfVerification>,
     dmarc: Option<dmarc_verify::DmarcVerification>,
+    arc: arc_verify::ArcVerification,
 }
 
 /// BEC 検出器。
@@ -380,6 +381,7 @@ impl BecDetector {
         self.check_dkim_crypto(independent_auth.as_ref(), &mut signals);
         self.check_spf_independent(independent_auth.as_ref(), &mut signals);
         self.check_dmarc_independent(independent_auth.as_ref(), &mut signals);
+        self.check_arc_independent(&req, independent_auth.as_ref(), &mut signals);
 
         // --- 6. LLM signal (the expensive one; done last)
         self.check_llm(&req, &mut signals)?;
@@ -1025,7 +1027,13 @@ impl BecDetector {
         let dkim = dkim_verify::verify_message(resolver, raw);
         let spf = spf_verify::verify_message(resolver, raw, req.return_path);
         let dmarc = dmarc_verify::verify_message(resolver, raw, &dkim, spf.as_ref());
-        Some(IndependentAuthResults { dkim, spf, dmarc })
+        let arc = arc_verify::verify_message(resolver, raw);
+        Some(IndependentAuthResults {
+            dkim,
+            spf,
+            dmarc,
+            arc,
+        })
     }
 
     /// DKIM 署名の暗号的検証 (独立検証)。
@@ -1174,6 +1182,39 @@ impl BecDetector {
             dmarc_verify::DmarcVerificationStatus::Unknown
             | dmarc_verify::DmarcVerificationStatus::None => {}
         }
+    }
+
+    /// ARC の構造と AMS の独立検証。
+    ///
+    /// `MessageSignaturesPass` は seal 連鎖と中継者の信頼性を証明しないため
+    /// 緩和シグナルには使わない。Fail は偽造・構造不正・署名改竄の証拠なので加点する。
+    fn check_arc_independent(
+        &self,
+        req: &AssessmentRequest<'_>,
+        auth: Option<&IndependentAuthResults>,
+        signals: &mut Vec<Signal>,
+    ) {
+        let Some(result) = auth.map(|a| &a.arc) else {
+            return;
+        };
+        if result.status != arc_verify::ArcVerificationStatus::Fail {
+            return;
+        }
+        let claimed_pass = matches!(req.auth.arc, Some(AuthVerdict::Pass));
+        signals.push(Signal {
+            family: SignalFamily::Authentication,
+            contribution: if claimed_pass { 0.32 } else { 0.18 },
+            label: "ARC の独立検証に失敗".to_string(),
+            rationale: format!(
+                "ARC set の構造と ARC-Message-Signature を独立に検証した結果、無効でした ({})。{}",
+                result.detail,
+                if claimed_pass {
+                    "受信サーバは ARC pass を申告しています。"
+                } else {
+                    "サーバ申告ではなく本検出器自身の検証結果です。"
+                }
+            ),
+        });
     }
 
     fn check_llm(
@@ -3272,6 +3313,37 @@ mod tests {
     }
 
     #[test]
+    fn malformed_arc_adds_independent_failure_signal() {
+        let resolver = AuthDnsResolver(&[]);
+        let det = BecDetector::new(Box::new(MockLlm {
+            prob: 0.0,
+            expl: "none".into(),
+        }))
+        .with_dkim_resolver(std::sync::Arc::new(resolver));
+        let mut raw = "ARC-Message-Signature: i=1; a=rsa-sha256; d=example.com; s=x; h=from; bh=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=; b=aaaa
+".to_string();
+        raw.push_str(&dmarc_raw_message(
+            "example.com",
+            "mail.example.com",
+            "192.0.2.10",
+        ));
+        let a = det
+            .assess(dmarc_req(
+                raw.as_bytes(),
+                "bounce@mail.example.com",
+                "Executive <ceo@example.com>",
+            ))
+            .expect("assess failed");
+        assert!(
+            a.signals
+                .iter()
+                .any(|s| s.label == "ARC の独立検証に失敗" && s.contribution == 0.18),
+            "不正な ARC set は独立検証 fail になるべき: {:?}",
+            a.signals
+        );
+    }
+
+    #[test]
     fn dmarc_independent_pass_adds_mitigation_signal() {
         let resolver = AuthDnsResolver(&[
             ("_dmarc.example.com", "v=DMARC1; p=reject"),
@@ -3302,6 +3374,8 @@ mod tests {
 
 pub mod account_diff;
 pub mod aitm;
+/// ARC set の構造と AMS の独立検証。
+pub mod arc_verify;
 pub mod dkim_check;
 /// DKIM 署名の暗号的検証 (DNS 公開鍵による独立検証)。
 pub mod dkim_verify;
