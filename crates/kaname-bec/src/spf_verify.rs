@@ -180,7 +180,8 @@ fn extract_source_ip(received: &str) -> Option<IpAddr> {
 }
 
 fn parse_ip_token(token: &str) -> Option<IpAddr> {
-    let cleaned = token.trim_matches(|c| matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';'));
+    let cleaned =
+        token.trim_matches(|c| matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';'));
     let cleaned = cleaned
         .strip_prefix("ipv6:")
         .or_else(|| cleaned.strip_prefix("IPv6:"))
@@ -253,15 +254,7 @@ fn evaluate_domain(
             SpfVerificationStatus::None,
             format!("{domain} に SPF レコードがありません"),
         ),
-        [record] => evaluate_record(
-            resolver,
-            ip,
-            &domain,
-            record,
-            depth,
-            lookups,
-            visited,
-        ),
+        [record] => evaluate_record(resolver, ip, &domain, record, depth, lookups, visited),
         _ => (
             SpfVerificationStatus::Neutral,
             format!("{domain} に複数の SPF レコードがあります"),
@@ -344,14 +337,7 @@ fn evaluate_record(
                     format!("{domain} の include target `{target}` は未対応形式です"),
                 );
             }
-            let (child, _) = evaluate_domain(
-                resolver,
-                ip,
-                target,
-                depth + 1,
-                lookups,
-                visited,
-            );
+            let (child, _) = evaluate_domain(resolver, ip, target, depth + 1, lookups, visited);
             // RFC 7208: include は子ドメインの Pass だけを親側の一致として扱う。
             // 子が Fail/Neutral/None でも親レコードの次 mechanism へ進む。
             if child == SpfVerificationStatus::Pass {
@@ -491,9 +477,7 @@ mod tests {
         MockResolver {
             txt: records
                 .iter()
-                .map(|(name, value)| {
-                    (normalize_domain(name), vec![(*value).to_string()])
-                })
+                .map(|(name, value)| (normalize_domain(name), vec![(*value).to_string()]))
                 .collect(),
         }
     }

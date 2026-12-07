@@ -1105,7 +1105,8 @@ impl BecDetector {
                     ),
                 });
             }
-            spf_verify::SpfVerificationStatus::Neutral | spf_verify::SpfVerificationStatus::None => {}
+            spf_verify::SpfVerificationStatus::Neutral
+            | spf_verify::SpfVerificationStatus::None => {}
         }
     }
 
@@ -3126,7 +3127,6 @@ mod tests {
             a.signals
         );
     }
-
 }
 
 pub mod account_diff;
@@ -3134,7 +3134,7 @@ pub mod aitm;
 pub mod dkim_check;
 /// DKIM 署名の暗号的検証 (DNS 公開鍵による独立検証)。
 pub mod dkim_verify;
-/// SPF の DNS レコードによる独立検証。
-pub mod spf_verify;
 /// Reply-To スプーフィング + 表示名詐称の検出。
 pub mod reply_to_spoof;
+/// SPF の DNS レコードによる独立検証。
+pub mod spf_verify;
