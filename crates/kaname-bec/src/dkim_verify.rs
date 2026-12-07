@@ -85,6 +85,13 @@ pub trait DkimKeyResolver: Send + Sync {
             "MX レコード参照は未対応です".to_string(),
         ))
     }
+
+    fn lookup_ptr(&self, name: &str) -> Result<Vec<String>, DkimResolveError> {
+        let _ = name;
+        Err(DkimResolveError::Temporary(
+            "PTR レコード参照は未対応です".to_string(),
+        ))
+    }
 }
 
 // ============================================================================
@@ -1167,6 +1174,19 @@ impl DkimKeyResolver for UdpDkimKeyResolver {
         }
         Err(last_err)
     }
+
+    fn lookup_ptr(&self, name: &str) -> Result<Vec<String>, DkimResolveError> {
+        let mut last_err =
+            DkimResolveError::Temporary("DNS サーバが設定されていません".to_string());
+        for server in &self.servers {
+            match self.query(server, name, 12) {
+                Ok(answer) => return Ok(answer.ptr_records),
+                Err(DkimResolveError::NotFound) => return Err(DkimResolveError::NotFound),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
 }
 
 const ID_MISMATCH: &str = "dns-id-mismatch";
@@ -1215,6 +1235,7 @@ struct DnsAnswer {
     a_records: Vec<std::net::Ipv4Addr>,
     aaaa_records: Vec<std::net::Ipv6Addr>,
     mx_records: Vec<String>,
+    ptr_records: Vec<String>,
     cname: Option<String>,
 }
 
@@ -1222,6 +1243,7 @@ impl DnsAnswer {
     fn has_type(&self, qtype: u16) -> bool {
         match qtype {
             1 => !self.a_records.is_empty(),
+            12 => !self.ptr_records.is_empty(),
             15 => !self.mx_records.is_empty(),
             16 => !self.texts.is_empty(),
             28 => !self.aaaa_records.is_empty(),
@@ -1264,6 +1286,7 @@ fn parse_dns_response(pkt: &[u8], expect_id: u16) -> Result<DnsAnswer, DkimResol
     let mut a_records = Vec::new();
     let mut aaaa_records = Vec::new();
     let mut mx_records = Vec::new();
+    let mut ptr_records = Vec::new();
     let mut cname = None;
     for _ in 0..an {
         let (_, next) = read_dns_name(pkt, pos).ok_or_else(|| temporary("応答部が不正です"))?;
@@ -1301,6 +1324,11 @@ fn parse_dns_response(pkt: &[u8], expect_id: u16) -> Result<DnsAnswer, DkimResol
                     }
                 }
             }
+            12 => {
+                if let Some((target, _)) = read_dns_name(pkt, rdata_start) {
+                    ptr_records.push(target);
+                }
+            }
             16 => {
                 // TXT: <len><bytes> の列を連結する
                 let mut joined = Vec::new();
@@ -1330,6 +1358,7 @@ fn parse_dns_response(pkt: &[u8], expect_id: u16) -> Result<DnsAnswer, DkimResol
         a_records,
         aaaa_records,
         mx_records,
+        ptr_records,
         cname,
     })
 }
@@ -1783,6 +1812,38 @@ mod tests {
         pkt.push(0);
         let answer = parse_dns_response(&pkt, 0x1234).unwrap();
         assert_eq!(answer.mx_records, vec!["mail.example.com".to_string()]);
+    }
+
+    #[test]
+    fn dns_response_parses_ptr() {
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&0x1234u16.to_be_bytes());
+        pkt.extend_from_slice(&[0x81, 0x80]);
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        let question_at = pkt.len();
+        for label in ["10", "2", "0", "192", "in-addr", "arpa"] {
+            pkt.push(label.len() as u8);
+            pkt.extend_from_slice(label.as_bytes());
+        }
+        pkt.push(0);
+        pkt.extend_from_slice(&12u16.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&[0xc0, question_at as u8]);
+        pkt.extend_from_slice(&12u16.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&300u32.to_be_bytes());
+        let ptr_len = 1 + 4 + 1 + 7 + 1 + 3 + 1;
+        pkt.extend_from_slice(&(ptr_len as u16).to_be_bytes());
+        for label in ["mail", "example", "com"] {
+            pkt.push(label.len() as u8);
+            pkt.extend_from_slice(label.as_bytes());
+        }
+        pkt.push(0);
+        let answer = parse_dns_response(&pkt, 0x1234).unwrap();
+        assert_eq!(answer.ptr_records, vec!["mail.example.com".to_string()]);
     }
 
     #[test]
