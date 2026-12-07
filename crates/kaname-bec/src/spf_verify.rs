@@ -10,9 +10,9 @@
 //! # 対応範囲
 //!
 //! 新規依存を増やさず標準ライブラリのみで実装するため、対応する mechanism は
-//! `ip4` / `ip6` / `a` / `mx` / `exists` / `include` / `all` / `redirect` と、
+//! `ip4` / `ip6` / `a` / `mx` / `exists` / `ptr` / `include` / `all` / `redirect` と、
 //! 基本マクロ・transformer の展開に限る。
-//! `ptr` や未対応形式のマクロ (`%{...}`) を含むレコードは、それらが判定を
+//! `%{p}` など未対応形式のマクロ (`%{...}`) を含むレコードは、それらが判定を
 //! 左右し得る場合に限り `Neutral` を返す。すなわち「分からないものを
 //! pass/fail と偽らない」ことを優先し、決定的に分かる場合だけシグナル化する。
 //!
@@ -642,8 +642,22 @@ fn evaluate_record(
             }
         }
 
-        // ptr は逆引き検証が必要。未対応形式のマクロもある。未対応 mechanism は一致する
-        // かもしれず、一致すれば
+        if mechanism == "ptr" || mechanism.starts_with("ptr:") {
+            match evaluate_ptr_mechanism(resolver, ip, domain, macro_context, mechanism, lookups) {
+                MechanismOutcome::Match => {
+                    return (
+                        status_for_qualifier(qualifier),
+                        format!("{domain} の `{term}` に一致しました"),
+                    );
+                }
+                MechanismOutcome::NoMatch => continue,
+                MechanismOutcome::Unknown(detail) => {
+                    return (SpfVerificationStatus::Neutral, detail);
+                }
+            }
+        }
+
+        // 未対応形式のマクロや未知 mechanism は一致するかもしれず、一致すれば
         // 後続 mechanism は評価されない。したがって後続の -all を確定結果に
         // 使わず、この時点で中立に倒す (先に確定した supported match は有効)。
         return (
@@ -786,6 +800,125 @@ fn evaluate_exists_mechanism(
         Ok(_) | Err(crate::dkim_verify::DkimResolveError::NotFound) => MechanismOutcome::NoMatch,
         Err(crate::dkim_verify::DkimResolveError::Temporary(detail)) => {
             MechanismOutcome::Unknown(format!("{domain} の exists 参照に失敗しました: {detail}"))
+        }
+    }
+}
+
+/// SPF の `ptr` mechanism を評価する。逆引き名そのものではなく、
+/// forward-confirmed (PTR → A/AAAA が接続元 IP に戻る) 名前だけを使う。
+fn evaluate_ptr_mechanism(
+    resolver: &dyn DkimKeyResolver,
+    ip: IpAddr,
+    domain: &str,
+    macro_context: &MacroContext,
+    mechanism: &str,
+    lookups: &mut usize,
+) -> MechanismOutcome {
+    let target = if mechanism == "ptr" {
+        domain.to_string()
+    } else {
+        mechanism
+            .strip_prefix("ptr:")
+            .map(str::to_string)
+            .unwrap_or_default()
+    };
+    if target.is_empty() {
+        return MechanismOutcome::Unknown(format!("{domain} の SPF ptr mechanism が不正です"));
+    }
+    let Ok(target) = expand_macros(&target, macro_context, domain) else {
+        return MechanismOutcome::Unknown(format!(
+            "{domain} の SPF ptr mechanism `{mechanism}` は未対応のマクロ形式です"
+        ));
+    };
+    let target = normalize_domain(&target);
+    if target.is_empty() {
+        return MechanismOutcome::Unknown(format!("{domain} の SPF ptr target が空です"));
+    }
+    if !consume_lookup(lookups) {
+        return MechanismOutcome::Unknown("SPF DNS lookup 上限 (10) を超えました".to_string());
+    }
+    let reverse_name = reverse_dns_name(ip);
+    let ptr_names = match resolver.lookup_ptr(&reverse_name) {
+        Ok(names) => names,
+        Err(crate::dkim_verify::DkimResolveError::NotFound) => return MechanismOutcome::NoMatch,
+        Err(crate::dkim_verify::DkimResolveError::Temporary(detail)) => {
+            return MechanismOutcome::Unknown(format!(
+                "{domain} の PTR 参照に失敗しました: {detail}"
+            ));
+        }
+    };
+
+    let mut resolution_error = None;
+    for ptr_name in ptr_names.iter().take(10) {
+        let ptr_name = normalize_domain(ptr_name);
+        if ptr_name.is_empty() {
+            continue;
+        }
+        let forward_matches = match ip {
+            IpAddr::V4(connecting) => match resolver.lookup_a(&ptr_name) {
+                Ok(addresses) => addresses.contains(&connecting),
+                Err(crate::dkim_verify::DkimResolveError::NotFound) => false,
+                Err(crate::dkim_verify::DkimResolveError::Temporary(detail)) => {
+                    resolution_error = Some(detail);
+                    continue;
+                }
+            },
+            IpAddr::V6(connecting) => match resolver.lookup_aaaa(&ptr_name) {
+                Ok(addresses) => addresses.contains(&connecting),
+                Err(crate::dkim_verify::DkimResolveError::NotFound) => false,
+                Err(crate::dkim_verify::DkimResolveError::Temporary(detail)) => {
+                    resolution_error = Some(detail);
+                    continue;
+                }
+            },
+        };
+        if forward_matches && domain_or_subdomain_matches(&ptr_name, &target) {
+            return MechanismOutcome::Match;
+        }
+    }
+    if let Some(detail) = resolution_error {
+        MechanismOutcome::Unknown(format!(
+            "{domain} の PTR forward 確認に失敗しました: {detail}"
+        ))
+    } else if ptr_names.len() > 10 {
+        MechanismOutcome::Unknown(format!(
+            "{domain} の PTR 候補が多すぎるため全件を確認できません"
+        ))
+    } else {
+        MechanismOutcome::NoMatch
+    }
+}
+
+fn domain_or_subdomain_matches(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|rest| rest.ends_with('.'))
+}
+
+fn reverse_dns_name(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(ip) => format!(
+            "{}.{}.{}.{}.in-addr.arpa",
+            ip.octets()[3],
+            ip.octets()[2],
+            ip.octets()[1],
+            ip.octets()[0]
+        ),
+        IpAddr::V6(ip) => {
+            let nibbles = ip
+                .octets()
+                .iter()
+                .rev()
+                .flat_map(|octet| [octet & 0x0f, octet >> 4])
+                .map(|nibble| {
+                    char::from_digit(u32::from(nibble), 16)
+                        .unwrap_or('0')
+                        .to_string()
+                })
+                .collect::<Vec<_>>()
+                .join(".");
+            format!("{nibbles}.ip6.arpa")
         }
     }
 }
@@ -1016,6 +1149,7 @@ mod tests {
         a: HashMap<String, Vec<std::net::Ipv4Addr>>,
         aaaa: HashMap<String, Vec<std::net::Ipv6Addr>>,
         mx: HashMap<String, Vec<String>>,
+        ptr: HashMap<String, Vec<String>>,
     }
 
     impl DkimKeyResolver for MockResolver {
@@ -1046,6 +1180,13 @@ mod tests {
                 .cloned()
                 .ok_or(DkimResolveError::NotFound)
         }
+
+        fn lookup_ptr(&self, name: &str) -> Result<Vec<String>, DkimResolveError> {
+            self.ptr
+                .get(&normalize_domain(name))
+                .cloned()
+                .ok_or(DkimResolveError::NotFound)
+        }
     }
 
     fn resolver(records: &[(&str, &str)]) -> MockResolver {
@@ -1057,6 +1198,7 @@ mod tests {
             a: HashMap::new(),
             aaaa: HashMap::new(),
             mx: HashMap::new(),
+            ptr: HashMap::new(),
         }
     }
 
@@ -1095,9 +1237,9 @@ mod tests {
 
     #[test]
     fn unsupported_mechanism_prevents_false_fail() {
-        // `ptr` が一致するかもしれないため、未対応だからといって後続の -all で
+        // 未知 mechanism が一致するかもしれないため、未対応だからといって後続の -all で
         // 確定 fail にしてはいけない。
-        let r = resolver(&[("sender.example", "v=spf1 ptr -all")]);
+        let r = resolver(&[("sender.example", "v=spf1 foo -all")]);
         let raw = message("198.51.100.10", "bounce@sender.example");
         let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
         assert_eq!(result.status, SpfVerificationStatus::Neutral);
@@ -1225,6 +1367,38 @@ mod tests {
             vec!["192.0.2.10".parse().expect("ip")],
         );
         let raw = message("198.51.100.10", "bounce@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Fail);
+    }
+
+    #[test]
+    fn ptr_mechanism_passes_only_after_forward_confirmation() {
+        let mut r = resolver(&[("sender.example", "v=spf1 ptr -all")]);
+        r.ptr.insert(
+            "10.2.0.192.in-addr.arpa".to_string(),
+            vec!["host.sender.example".to_string()],
+        );
+        r.a.insert(
+            "host.sender.example".to_string(),
+            vec!["192.0.2.10".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "bounce@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn ptr_mechanism_rejects_unvalidated_reverse_name() {
+        let mut r = resolver(&[("sender.example", "v=spf1 ptr -all")]);
+        r.ptr.insert(
+            "10.2.0.192.in-addr.arpa".to_string(),
+            vec!["host.sender.example".to_string()],
+        );
+        r.a.insert(
+            "host.sender.example".to_string(),
+            vec!["198.51.100.10".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "bounce@sender.example");
         let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
         assert_eq!(result.status, SpfVerificationStatus::Fail);
     }
