@@ -61,6 +61,30 @@ pub trait DkimKeyResolver: Send + Sync {
     /// 1 要素 = 1 TXT レコード。レコード内の複数の character-string は
     /// 連結済みの文字列として返すこと。
     fn lookup_txt(&self, name: &str) -> Result<Vec<String>, DkimResolveError>;
+
+    /// `name` の A レコードを返す。SPF 以外で使わない実装では未対応のままでよい。
+    fn lookup_a(&self, name: &str) -> Result<Vec<std::net::Ipv4Addr>, DkimResolveError> {
+        let _ = name;
+        Err(DkimResolveError::Temporary(
+            "A レコード参照は未対応です".to_string(),
+        ))
+    }
+
+    /// `name` の AAAA レコードを返す。SPF 以外で使わない実装では未対応のままでよい。
+    fn lookup_aaaa(&self, name: &str) -> Result<Vec<std::net::Ipv6Addr>, DkimResolveError> {
+        let _ = name;
+        Err(DkimResolveError::Temporary(
+            "AAAA レコード参照は未対応です".to_string(),
+        ))
+    }
+
+    /// `name` の MX レコードの exchange 名を返す。preference は SPF では使わない。
+    fn lookup_mx(&self, name: &str) -> Result<Vec<String>, DkimResolveError> {
+        let _ = name;
+        Err(DkimResolveError::Temporary(
+            "MX レコード参照は未対応です".to_string(),
+        ))
+    }
 }
 
 // ============================================================================
@@ -1028,18 +1052,20 @@ impl UdpDkimKeyResolver {
         &self,
         server: &std::net::SocketAddr,
         name: &str,
-    ) -> Result<Vec<String>, DkimResolveError> {
-        self.query_inner(server, name, 0)
+        qtype: u16,
+    ) -> Result<DnsAnswer, DkimResolveError> {
+        self.query_inner(server, name, qtype, 0)
     }
 
     fn query_inner(
         &self,
         server: &std::net::SocketAddr,
         name: &str,
+        qtype: u16,
         depth: u8,
-    ) -> Result<Vec<String>, DkimResolveError> {
+    ) -> Result<DnsAnswer, DkimResolveError> {
         let id = transaction_id();
-        let packet = build_dns_query(name, id).ok_or_else(|| {
+        let packet = build_dns_query(name, id, qtype).ok_or_else(|| {
             DkimResolveError::Temporary(format!("DNS クエリ名が不正です: {name}"))
         })?;
         let bind_addr = if server.is_ipv6() {
@@ -1077,12 +1103,12 @@ impl UdpDkimKeyResolver {
         let answer = answer.ok_or_else(|| {
             DkimResolveError::Temporary("DNS 応答の ID が一致しません".to_string())
         })?;
-        if !answer.texts.is_empty() {
-            return Ok(answer.texts);
+        if answer.has_type(qtype) {
+            return Ok(answer);
         }
-        if let Some(target) = answer.cname {
+        if let Some(target) = answer.cname.clone() {
             if depth == 0 {
-                return self.query_inner(server, &target, depth + 1);
+                return self.query_inner(server, &target, qtype, depth + 1);
             }
         }
         Err(DkimResolveError::NotFound)
@@ -1094,8 +1120,47 @@ impl DkimKeyResolver for UdpDkimKeyResolver {
         let mut last_err =
             DkimResolveError::Temporary("DNS サーバが設定されていません".to_string());
         for server in &self.servers {
-            match self.query(server, name) {
-                Ok(records) => return Ok(records),
+            match self.query(server, name, 16) {
+                Ok(answer) => return Ok(answer.texts),
+                Err(DkimResolveError::NotFound) => return Err(DkimResolveError::NotFound),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    fn lookup_a(&self, name: &str) -> Result<Vec<std::net::Ipv4Addr>, DkimResolveError> {
+        let mut last_err =
+            DkimResolveError::Temporary("DNS サーバが設定されていません".to_string());
+        for server in &self.servers {
+            match self.query(server, name, 1) {
+                Ok(answer) => return Ok(answer.a_records),
+                Err(DkimResolveError::NotFound) => return Err(DkimResolveError::NotFound),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    fn lookup_aaaa(&self, name: &str) -> Result<Vec<std::net::Ipv6Addr>, DkimResolveError> {
+        let mut last_err =
+            DkimResolveError::Temporary("DNS サーバが設定されていません".to_string());
+        for server in &self.servers {
+            match self.query(server, name, 28) {
+                Ok(answer) => return Ok(answer.aaaa_records),
+                Err(DkimResolveError::NotFound) => return Err(DkimResolveError::NotFound),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    fn lookup_mx(&self, name: &str) -> Result<Vec<String>, DkimResolveError> {
+        let mut last_err =
+            DkimResolveError::Temporary("DNS サーバが設定されていません".to_string());
+        for server in &self.servers {
+            match self.query(server, name, 15) {
+                Ok(answer) => return Ok(answer.mx_records),
                 Err(DkimResolveError::NotFound) => return Err(DkimResolveError::NotFound),
                 Err(e) => last_err = e,
             }
@@ -1116,8 +1181,8 @@ fn transaction_id() -> u16 {
     ((nanos >> 8) ^ (std::process::id() << 4)) as u16
 }
 
-/// DNS TXT 問い合わせパケットを組み立てる (RD + EDNS0)。
-fn build_dns_query(name: &str, id: u16) -> Option<Vec<u8>> {
+/// DNS 問い合わせパケットを組み立てる (RD + EDNS0)。
+fn build_dns_query(name: &str, id: u16, qtype: u16) -> Option<Vec<u8>> {
     let mut pkt = Vec::with_capacity(64);
     pkt.extend_from_slice(&id.to_be_bytes());
     pkt.extend_from_slice(&[0x01, 0x00]); // RD
@@ -1133,7 +1198,7 @@ fn build_dns_query(name: &str, id: u16) -> Option<Vec<u8>> {
         pkt.extend_from_slice(label.as_bytes());
     }
     pkt.push(0);
-    pkt.extend_from_slice(&16u16.to_be_bytes()); // QTYPE = TXT
+    pkt.extend_from_slice(&qtype.to_be_bytes()); // QTYPE
     pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
                                                 // OPT pseudo-RR: name=root, type=41, class=受信バッファ 1232, ttl=0, rdlen=0
     pkt.push(0);
@@ -1147,7 +1212,22 @@ fn build_dns_query(name: &str, id: u16) -> Option<Vec<u8>> {
 #[derive(Debug)]
 struct DnsAnswer {
     texts: Vec<String>,
+    a_records: Vec<std::net::Ipv4Addr>,
+    aaaa_records: Vec<std::net::Ipv6Addr>,
+    mx_records: Vec<String>,
     cname: Option<String>,
+}
+
+impl DnsAnswer {
+    fn has_type(&self, qtype: u16) -> bool {
+        match qtype {
+            1 => !self.a_records.is_empty(),
+            15 => !self.mx_records.is_empty(),
+            16 => !self.texts.is_empty(),
+            28 => !self.aaaa_records.is_empty(),
+            _ => false,
+        }
+    }
 }
 
 /// DNS 応答をパースし、TXT レコード群と CNAME の転送先を返す。
@@ -1181,6 +1261,9 @@ fn parse_dns_response(pkt: &[u8], expect_id: u16) -> Result<DnsAnswer, DkimResol
         }
     }
     let mut texts = Vec::new();
+    let mut a_records = Vec::new();
+    let mut aaaa_records = Vec::new();
+    let mut mx_records = Vec::new();
     let mut cname = None;
     for _ in 0..an {
         let (_, next) = read_dns_name(pkt, pos).ok_or_else(|| temporary("応答部が不正です"))?;
@@ -1197,6 +1280,27 @@ fn parse_dns_response(pkt: &[u8], expect_id: u16) -> Result<DnsAnswer, DkimResol
             .ok_or_else(|| temporary("応答部が不正です"))?;
         let rdata = &pkt[rdata_start..rdata_end];
         match rtype {
+            1 => {
+                if rdata.len() == 4 {
+                    a_records.push(std::net::Ipv4Addr::new(
+                        rdata[0], rdata[1], rdata[2], rdata[3],
+                    ));
+                }
+            }
+            28 => {
+                if rdata.len() == 16 {
+                    let mut octets = [0u8; 16];
+                    octets.copy_from_slice(rdata);
+                    aaaa_records.push(std::net::Ipv6Addr::from(octets));
+                }
+            }
+            15 => {
+                if rdata.len() > 2 {
+                    if let Some((exchange, _)) = read_dns_name(pkt, rdata_start + 2) {
+                        mx_records.push(exchange);
+                    }
+                }
+            }
             16 => {
                 // TXT: <len><bytes> の列を連結する
                 let mut joined = Vec::new();
@@ -1221,7 +1325,13 @@ fn parse_dns_response(pkt: &[u8], expect_id: u16) -> Result<DnsAnswer, DkimResol
         }
         pos = rdata_end;
     }
-    Ok(DnsAnswer { texts, cname })
+    Ok(DnsAnswer {
+        texts,
+        a_records,
+        aaaa_records,
+        mx_records,
+        cname,
+    })
 }
 
 /// 圧縮ポインタ対応で DNS 名を読む。戻り値は (名前, 読み進めた位置)。
@@ -1572,7 +1682,7 @@ mod tests {
 
     #[test]
     fn dns_query_builds() {
-        let pkt = build_dns_query("sel1._domainkey.example.com", 0x1234).unwrap();
+        let pkt = build_dns_query("sel1._domainkey.example.com", 0x1234, 16).unwrap();
         assert_eq!(&pkt[0..2], &[0x12, 0x34]);
         assert_eq!(u16::from_be_bytes([pkt[4], pkt[5]]), 1, "QDCOUNT");
         assert_eq!(u16::from_be_bytes([pkt[10], pkt[11]]), 1, "ARCOUNT (EDNS)");
@@ -1611,6 +1721,68 @@ mod tests {
         let answer = parse_dns_response(&pkt, 0x1234).unwrap();
         assert_eq!(answer.texts, vec!["v=DKIM1; p=ABC".to_string()]);
         assert!(answer.cname.is_none());
+    }
+
+    #[test]
+    fn dns_response_parses_a_and_mx() {
+        // A 応答。
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&0x1234u16.to_be_bytes());
+        pkt.extend_from_slice(&[0x81, 0x80]);
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        let question_at = pkt.len();
+        for label in ["example", "com"] {
+            pkt.push(label.len() as u8);
+            pkt.extend_from_slice(label.as_bytes());
+        }
+        pkt.push(0);
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&[0xc0, question_at as u8]);
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&300u32.to_be_bytes());
+        pkt.extend_from_slice(&4u16.to_be_bytes());
+        pkt.extend_from_slice(&[192, 0, 2, 10]);
+        let answer = parse_dns_response(&pkt, 0x1234).unwrap();
+        assert_eq!(
+            answer.a_records,
+            vec![std::net::Ipv4Addr::new(192, 0, 2, 10)]
+        );
+
+        // MX 応答。exchange は圧縮しないラベル列で置く。
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&0x1234u16.to_be_bytes());
+        pkt.extend_from_slice(&[0x81, 0x80]);
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        pkt.extend_from_slice(&0u16.to_be_bytes());
+        let question_at = pkt.len();
+        for label in ["example", "com"] {
+            pkt.push(label.len() as u8);
+            pkt.extend_from_slice(label.as_bytes());
+        }
+        pkt.push(0);
+        pkt.extend_from_slice(&15u16.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&[0xc0, question_at as u8]);
+        pkt.extend_from_slice(&15u16.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&300u32.to_be_bytes());
+        let exchange_len = 2 + 1 + 4 + 1 + 7 + 1 + 3 + 1;
+        pkt.extend_from_slice(&(exchange_len as u16).to_be_bytes());
+        pkt.extend_from_slice(&10u16.to_be_bytes()); // preference
+        for label in ["mail", "example", "com"] {
+            pkt.push(label.len() as u8);
+            pkt.extend_from_slice(label.as_bytes());
+        }
+        pkt.push(0);
+        let answer = parse_dns_response(&pkt, 0x1234).unwrap();
+        assert_eq!(answer.mx_records, vec!["mail.example.com".to_string()]);
     }
 
     #[test]

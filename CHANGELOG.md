@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+### Security — SPF `a`/`mx` mechanism の独立 DNS 評価を追加: `kaname-bec::spf_verify` が対象ドメインの A/AAAA/MX レコードを辿り、`a`/`mx` mechanism と IPv4/IPv6 CIDR を評価する。これらを含む一般的な SPF レコードを中立のまま保留せず、確定できる pass/fail だけを認証シグナルへ反映する。`ptr`/`exists`/マクロは引き続き未対応で中立扱い。
+
 ### Security — DMARC の独立評価 (`kaname-bec::dmarc_verify`) を追加: `_dmarc.<From ドメイン>` (なければ親ドメイン) の DNS TXT を受信側で参照し、独立検証済み SPF/DKIM と From ドメインのアライメントを評価する。`adkim`/`aspf`/`sp`/`pct` を解釈し、確定できない場合は中立に倒す。aligned pass の有無が確定した場合のみ DMARC fail/pass を BEC の認証シグナルへ配線。組織ドメイン判定は Public Suffix List を使わない近似であり、ARC の独立検証は引き続き未実装。
 
 ### Security — SPF の独立検証 (`kaname-bec::spf_verify`) を追加: 接続先サーバの `Authentication-Results` 申告に依存せず、最上位 `Received:` の接続元 IP と envelope sender ドメインの DNS TXT を受信側で評価する。`ip4`/`ip6`/`include`/`all`/`redirect` を対象とし、`a`/`mx`/`ptr`/`exists`/マクロなど判定を確定できないレコードは中立に倒す。独立 SPF fail/softfail/pass を BEC の認証シグナルへ配線 (DNS 参照は DKIM 独立検証と同じリゾルバを利用)。DMARC と ARC の独立検証は引き続き未実装。
