@@ -1186,7 +1186,7 @@ impl BecDetector {
 
     /// ARC の構造と AMS の独立検証。
     ///
-    /// `MessageSignaturesPass` は seal 連鎖と中継者の信頼性を証明しないため
+    /// `Pass` は seal 連鎖と中継者の信頼性を証明しないため
     /// 緩和シグナルには使わない。Fail は偽造・構造不正・署名改竄の証拠なので加点する。
     fn check_arc_independent(
         &self,

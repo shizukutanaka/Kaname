@@ -1,7 +1,7 @@
 //! ARC (RFC 8617) の構造と `ARC-Message-Signature` の独立検証。
 //!
 //! 現時点では受信サーバ申告を信用せず、ARC set の構造整合性と
-//! AMS の DKIM 互換署名を検証する。`ARC-Seal` による連鎖そのものの
+//! 最新 instance の AMS の DKIM 互換署名を検証する。`ARC-Seal` による連鎖そのものの
 //! 暗号検証は未対応なので、pass を信頼の根拠には使わない。
 
 use crate::dkim_verify::{DkimKeyResolver, DkimVerificationStatus};
@@ -9,8 +9,8 @@ use crate::dkim_verify::{DkimKeyResolver, DkimVerificationStatus};
 /// ARC 評価の結末。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArcVerificationStatus {
-    /// 構造が整合し、全 AMS が暗号的に検証できた。連鎖 seal は未検証。
-    MessageSignaturesPass,
+    /// 構造が整合し、最新 instance の AMS が暗号的に検証できた。連鎖 seal は未検証。
+    Pass,
     /// 構造不正または AMS の暗号検証失敗が確定した。
     Fail,
     /// DNS/未対応署名方式などで確定できない。
@@ -37,9 +37,9 @@ struct ArcHeaderSet {
 /// 生メッセージの ARC set を評価する。
 #[must_use]
 pub fn verify_message(resolver: &dyn DkimKeyResolver, raw_message: &[u8]) -> ArcVerification {
-    let raw = String::from_utf8_lossy(raw_message);
     let mut sets: std::collections::BTreeMap<u32, ArcHeaderSet> = std::collections::BTreeMap::new();
-    for (name, value) in parse_headers(&raw) {
+    let mut ams_instances = Vec::new();
+    for (name, value) in parse_headers(raw_message) {
         let kind = match name.as_str() {
             "arc-authentication-results" => 0,
             "arc-message-signature" => 1,
@@ -59,7 +59,10 @@ pub fn verify_message(resolver: &dyn DkimKeyResolver, raw_message: &[u8]) -> Arc
         });
         match kind {
             0 if !entry.aar => entry.aar = true,
-            1 if !entry.ams => entry.ams = true,
+            1 if !entry.ams => {
+                entry.ams = true;
+                ams_instances.push(instance);
+            }
             2 if !entry.seal => entry.seal = true,
             _ => {
                 return ArcVerification {
@@ -73,6 +76,12 @@ pub fn verify_message(resolver: &dyn DkimKeyResolver, raw_message: &[u8]) -> Arc
         return ArcVerification {
             status: ArcVerificationStatus::None,
             detail: "ARC ヘッダがありません".to_string(),
+        };
+    }
+    if sets.len() > 50 {
+        return ArcVerification {
+            status: ArcVerificationStatus::Fail,
+            detail: "ARC set が上限の50を超えています".to_string(),
         };
     }
     let count = sets.len() as u32;
@@ -93,45 +102,50 @@ pub fn verify_message(resolver: &dyn DkimKeyResolver, raw_message: &[u8]) -> Arc
 
     let ams_results =
         crate::dkim_verify::verify_signatures_named(resolver, raw_message, "arc-message-signature");
-    if ams_results.len() != sets.len() {
+    if ams_results.len() != sets.len() || ams_instances.len() != sets.len() {
         return ArcVerification {
             status: ArcVerificationStatus::Fail,
             detail: "ARC-Message-Signature 数と ARC set 数が一致しません".to_string(),
         };
     }
-    if let Some(fail) = ams_results
+
+    // RFC 8617 §5.2: 最新 (最大 instance) の AMS だけが連鎖有効性の必須条件。
+    // 転送で本文が書き換えられた場合、古い AMS の bh= は不一致になりうるが、
+    // それは oldest-pass を下げるだけで Authenticated Received Chain 自体は fail にしない。
+    let Some((_, newest_ams)) = ams_instances
         .iter()
-        .find(|r| r.status == DkimVerificationStatus::Fail)
-    {
+        .zip(ams_results.iter())
+        .find(|(instance, _)| **instance == count)
+    else {
         return ArcVerification {
             status: ArcVerificationStatus::Fail,
+            detail: "最大 instance の ARC-Message-Signature が見つかりません".to_string(),
+        };
+    };
+    match newest_ams.status {
+        DkimVerificationStatus::Fail => ArcVerification {
+            status: ArcVerificationStatus::Fail,
             detail: format!(
-                "ARC-Message-Signature の暗号検証に失敗しました: {}",
-                fail.detail
+                "最新の ARC-Message-Signature (i={count}) の暗号検証に失敗しました: {}",
+                newest_ams.detail
             ),
-        };
-    }
-    if ams_results
-        .iter()
-        .any(|r| r.status == DkimVerificationStatus::Neutral)
-    {
-        return ArcVerification {
+        },
+        DkimVerificationStatus::Neutral => ArcVerification {
             status: ArcVerificationStatus::Unknown,
-            detail: "ARC-Message-Signature を DNS/署名方式の都合で確定できません".to_string(),
-        };
-    }
-    ArcVerification {
-        status: ArcVerificationStatus::MessageSignaturesPass,
-        detail: "ARC set の構造が整合し、全 ARC-Message-Signature が暗号的に検証できました (ARC-Seal 連鎖は未検証)".to_string(),
+            detail: format!(
+                "最新の ARC-Message-Signature (i={count}) を DNS/署名方式の都合で確定できません"
+            ),
+        },
+        DkimVerificationStatus::Pass => ArcVerification {
+            status: ArcVerificationStatus::Pass,
+            detail: "ARC set の構造が整合し、最新の ARC-Message-Signature が暗号的に検証できました (ARC-Seal 連鎖は未検証)".to_string(),
+        },
     }
 }
 
-fn parse_headers(raw: &str) -> Vec<(String, String)> {
-    let head = raw
-        .split("\r\n\r\n")
-        .next()
-        .or_else(|| raw.split("\n\n").next())
-        .unwrap_or(raw);
+fn parse_headers(raw_message: &[u8]) -> Vec<(String, String)> {
+    let (head_bytes, _) = crate::dkim_verify::split_message(raw_message);
+    let head = String::from_utf8_lossy(head_bytes);
     let mut unfolded: Vec<String> = Vec::new();
     for line in head.lines() {
         if line.starts_with([' ', '\t']) {
@@ -174,6 +188,37 @@ mod tests {
         }
     }
 
+    struct StaticResolver(&'static str);
+    impl DkimKeyResolver for StaticResolver {
+        fn lookup_txt(&self, name: &str) -> Result<Vec<String>, DkimResolveError> {
+            if name == "arcsel._domainkey.example.net" {
+                Ok(vec![self.0.to_string()])
+            } else {
+                Err(DkimResolveError::NotFound)
+            }
+        }
+    }
+
+    // RSA 1024bit のテスト専用鍵に対応する公開鍵レコード。署名値は
+    // この公開鍵に対応するテスト秘密鍵でメッセージ固定値へ署名したもの。
+    const ARC_RSA_RECORD: &str = "v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC/h+k/gzp/IV5f+C2W69OFXY+u/h9vGU2V9NHAIQB/LNJjdnbxVK7eTjHIAaflxMq95SWc6EQDNbl2TQuwH+tYL47AuriHmb/tImUDc5w9g6c2XYExC9V1NM12jE/xBGqRBlc9LimUP1JNah0bPxGyluYRkpvB4vH0+TOm0iYMHQIDAQAB";
+    const EMPTY_BODY_SHA256: &str = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    const INVALID_SHA256: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    const NEWEST_AMS_SIGNATURE: &str = "WJij5fOQdMb3Hhko6YPynMtsJyojfpQK0RUFjelUpDJ+yejBSNQGe1TE7ApbTSHIEjevW+WAiHjPuEpCEQu8cnyA2b9xyR6UfZQ1TAzQDc4uHEBhyDKrGanCbUxhim+H9KXQKfGI+KgLS5R8rnHXlrtEGQaXAlBTwGgKGgeUtJQ=";
+
+    fn two_instance_arc_message() -> String {
+        format!(
+            "ARC-Authentication-Results: i=2; mx.example.net; none\r\n\
+             ARC-Message-Signature: i=2; a=rsa-sha256; c=simple/simple; d=example.net; s=arcsel; h=from; bh={EMPTY_BODY_SHA256}; b={NEWEST_AMS_SIGNATURE}\r\n\
+             ARC-Seal: i=2; a=rsa-sha256; cv=pass; d=example.net; s=arcsel; b=AAAA\r\n\
+             ARC-Authentication-Results: i=1; mx.example.net; none\r\n\
+             ARC-Message-Signature: i=1; a=rsa-sha256; c=simple/simple; d=example.net; s=arcsel; h=from; bh={INVALID_SHA256}; b=AAAA\r\n\
+             ARC-Seal: i=1; a=rsa-sha256; cv=none; d=example.net; s=arcsel; b=AAAA\r\n\
+             From: Alice <alice@example.net>\r\n\
+             \r\n"
+        )
+    }
+
     #[test]
     fn missing_arc_is_none() {
         let result = verify_message(&NoDns, b"From: a@example.com\r\n\r\nbody\r\n");
@@ -192,5 +237,39 @@ mod tests {
         let raw = "ARC-Authentication-Results: i=2; mx.example; none\r\nARC-Message-Signature: i=2; a=rsa-sha256; d=example.com; s=x; h=from; bh=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=; b=aaaa\r\nARC-Seal: i=2; a=rsa-sha256; d=example.com; s=x; b=aaaa\r\nFrom: a@example.com\r\n\r\nbody\r\n";
         let result = verify_message(&NoDns, raw.as_bytes());
         assert_eq!(result.status, ArcVerificationStatus::Fail);
+    }
+
+    #[test]
+    fn newest_valid_ams_passes_despite_older_forwarding_damage() {
+        let raw = two_instance_arc_message();
+        let result = verify_message(&StaticResolver(ARC_RSA_RECORD), raw.as_bytes());
+        assert_eq!(
+            result.status,
+            ArcVerificationStatus::Pass,
+            "最新 AMS が valid なら古い AMS の転送損傷で連鎖を fail にしない: {}",
+            result.detail
+        );
+    }
+
+    #[test]
+    fn lf_boundary_wins_over_later_crlf_boundary_in_body() {
+        let raw = concat!(
+            "From: a@example.com\n",
+            "\n",
+            "body\n",
+            "ARC-Authentication-Results: i=1; mx.example; none\n",
+            "ARC-Message-Signature: i=1; a=rsa-sha256; d=example.com; s=x; h=from; bh=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=; b=aaaa\n",
+            "ARC-Seal: i=1; a=rsa-sha256; d=example.com; s=x; b=aaaa\n",
+            "\r\n",
+            "\r\n",
+            "quoted message\n"
+        );
+        let result = verify_message(&NoDns, raw.as_bytes());
+        assert_eq!(
+            result.status,
+            ArcVerificationStatus::None,
+            "LF-only の本来の境界以降にある引用ARCヘッダを署名対象にしない: {}",
+            result.detail
+        );
     }
 }
