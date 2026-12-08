@@ -100,7 +100,9 @@ pub fn verify_message(
         .iter()
         .map(String::as_str)
         .filter(|r| {
-            r.trim_start().len() >= 8 && r.trim_start()[..8].eq_ignore_ascii_case("v=dmarc1")
+            r.trim_start()
+                .get(..8)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("v=dmarc1"))
         })
         .collect();
     let [record] = records.as_slice() else {
@@ -405,5 +407,18 @@ mod tests {
         }
         let r = verify_message(&Empty, &raw("a@example.com"), &[], None);
         assert_eq!(r.map(|x| x.status), Some(DmarcVerificationStatus::None));
+    }
+
+    #[test]
+    fn multibyte_prefix_does_not_panic_and_is_not_dmarc() {
+        let r = verify_message(
+            &Resolver("あabcあ v=DMARC1; p=reject"),
+            &raw("a@example.com"),
+            &[],
+            None,
+        );
+        let r = r.expect("dmarc result");
+        assert_eq!(r.status, DmarcVerificationStatus::Unknown);
+        assert_eq!(r.detail, "DMARC レコードが0件または複数あります");
     }
 }
