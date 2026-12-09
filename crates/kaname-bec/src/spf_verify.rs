@@ -362,6 +362,39 @@ fn extract_helo_domain(received: &str) -> Option<String> {
     (!domain.is_empty()).then_some(domain)
 }
 
+/// term を mechanism 名照合用に小文字化する。ただし `%{...}` のマクロ文字
+/// だけは元のケースを保持する: RFC 7208 §7.3 では大文字マクロは「小文字と
+/// 同じ展開の後に URL エスケープ」する意味を持ち、term 全体を小文字化すると
+/// その区別が消えてエスケープ経路に到達できなくなる。それ以外の部分
+/// (mechanism 名・ドメインリテラル・transformer の `R` 等) は従来どおり
+/// 小文字化する。`%%` はリテラルの `%` であり、マクロ開始とはみなさない。
+fn lowercase_term_preserving_macro_letters(term: &str) -> String {
+    let bytes = term.as_bytes();
+    let mut out = String::with_capacity(term.len());
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos] == b'%' && bytes.get(pos + 1) == Some(&b'%') {
+            out.push_str("%%");
+            pos += 2;
+            continue;
+        }
+        if bytes[pos] == b'%' && bytes.get(pos + 1) == Some(&b'{') {
+            out.push_str("%{");
+            pos += 2;
+            if pos < bytes.len() {
+                let ch_len = term[pos..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&term[pos..pos + ch_len]);
+                pos += ch_len;
+            }
+            continue;
+        }
+        let ch_len = term[pos..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&term[pos..pos + ch_len].to_ascii_lowercase());
+        pos += ch_len;
+    }
+    out
+}
+
 /// SPF マクロ (`%{...}`) を RFC 7208 §7.2/§7.3 に従って展開する。
 /// `%{p}` は forward-confirmed な逆引き名のみに展開し、
 /// `exp` 専用の c/r/t は未対応として呼び出し側で中立に倒す。
@@ -636,7 +669,10 @@ fn evaluate_record(
         if term.eq_ignore_ascii_case("v=spf1") {
             continue;
         }
-        let lower = term.to_ascii_lowercase();
+        // マクロ文字のケース (RFC 7208 §7.3 の URL エスケープ指定) を
+        // 消さない形で小文字化する。通常の to_ascii_lowercase では
+        // `%{S}` が `%{s}` になり、大文字マクロの展開ができなくなる。
+        let lower = lowercase_term_preserving_macro_letters(term);
         if let Some(target) = lower.strip_prefix("redirect=") {
             redirect = Some(target.to_string());
             continue;
@@ -1583,6 +1619,112 @@ mod tests {
             vec!["192.0.2.1".parse().expect("ip")],
         );
         let raw = message("192.0.2.10", "bounce@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn expand_macros_escapes_only_for_uppercase_letters() {
+        // RFC 7208 §7.3: 大文字マクロは小文字と同じ展開の後に URL エスケープ
+        // する。エスケープ対象は RFC 3986 の unreserved 集合に無い文字。
+        let context = MacroContext {
+            sender: "user+tag@sender.example".to_string(),
+            sender_local: "user+tag".to_string(),
+            sender_domain: "sender.example".to_string(),
+            ip: "192.0.2.10".parse().expect("ip"),
+            helo: None,
+        };
+        let r = resolver(&[]);
+        assert_eq!(
+            expand_macros("%{S}", &context, "sender.example", &r).expect("展開できる"),
+            "user%2Btag%40sender.example"
+        );
+        assert_eq!(
+            expand_macros("%{s}", &context, "sender.example", &r).expect("展開できる"),
+            "user+tag@sender.example"
+        );
+        // unreserved 文字 (英数字と -._~) は大文字マクロでもエスケープしない。
+        assert_eq!(
+            expand_macros("%{D}", &context, "sender.example", &r).expect("展開できる"),
+            "sender.example"
+        );
+    }
+
+    #[test]
+    fn uppercase_local_macro_is_url_escaped_in_exists() {
+        // 公開側は %{L} のエスケープ済み名前で A レコードを置く。term の
+        // 小文字化でマクロ文字まで小文字になると、エスケープされない名前を
+        // 引いて正当な送信者を fail にしてしまう。
+        let mut r = resolver(&[("sender.example", "v=spf1 exists:%{L}._spf.example.net -all")]);
+        r.a.insert(
+            "user%2btag._spf.example.net".to_string(),
+            vec!["192.0.2.1".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "user+tag@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn uppercase_sender_macro_is_url_escaped_in_exists() {
+        let mut r = resolver(&[("sender.example", "v=spf1 exists:%{S}.example.net -all")]);
+        r.a.insert(
+            "user%2btag%40sender.example.example.net".to_string(),
+            vec!["192.0.2.1".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "user+tag@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn lowercase_local_macro_is_not_escaped_in_exists() {
+        // 小文字マクロはエスケープしない (対照: 大文字だけが対象)。
+        let mut r = resolver(&[("sender.example", "v=spf1 exists:%{l}._spf.example.net -all")]);
+        r.a.insert(
+            "user+tag._spf.example.net".to_string(),
+            vec!["192.0.2.1".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "user+tag@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn uppercase_macro_is_escaped_in_include_target() {
+        let r = resolver(&[
+            (
+                "sender.example",
+                "v=spf1 include:%{L}._spf.example.net -all",
+            ),
+            ("user%2Btag._spf.example.net", "v=spf1 ip4:192.0.2.10 -all"),
+        ]);
+        let raw = message("192.0.2.10", "user+tag@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn uppercase_macro_is_escaped_in_redirect_target() {
+        let r = resolver(&[
+            ("sender.example", "v=spf1 redirect=%{L}._spf.example.net"),
+            ("user%2Btag._spf.example.net", "v=spf1 ip4:192.0.2.10 -all"),
+        ]);
+        let raw = message("192.0.2.10", "user+tag@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn uppercase_mechanism_name_still_matches() {
+        // mechanism 名の大文字小文字は区別しない (従来どおり)。マクロ文字の
+        // 大文字だけがエスケープの意味を持つ。
+        let mut r = resolver(&[("sender.example", "v=spf1 EXISTS:%{L}._spf.example.net -all")]);
+        r.a.insert(
+            "user%2btag._spf.example.net".to_string(),
+            vec!["192.0.2.1".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "user+tag@sender.example");
         let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
         assert_eq!(result.status, SpfVerificationStatus::Pass);
     }
