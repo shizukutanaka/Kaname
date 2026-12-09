@@ -173,40 +173,142 @@ fn header_values(raw: &str, name: &str) -> Vec<String> {
 }
 
 /// 最上位 `Received:` の `from ... by ...` 部から接続元 IP を抽出する。
+///
+/// 送信者が制御できるのは EHLO/HELO で名乗った名前 (アドレスリテラルを
+/// 含む) だけであり、接続元 IP は受信サーバが記録した部分からだけ拾う。
+/// 優先順位:
+///
+/// 1. 括弧コメント内 (Postfix / Sendmail / Exchange / qmail が接続情報を
+///    書く場所)。`helo=[...]` の値は EHLO の申告そのものなので除く。
+///    例: `from [203.0.113.99] (unknown [198.51.100.7])` の接続元は後者。
+/// 2. ホスト名の後に続くブラケット (Exim の rcvhost 形式
+///    `from name [192.0.2.10]`)。受信サーバが記録した実接続元。
+/// 3. `from` 直後のアドレスリテラルは EHLO の申告 (RFC 5321 の
+///    Extended-Domain) であり接続元の記録ではない。ただし helo コメントを
+///    併記する形式 (Exim / CommuniGate の `from [192.0.2.10] (helo=name)`)
+///    ではサーバ側の接続記録なので、その場合に限り拾う。それ以外しか
+///    記録が無い場合は、申告 IP で評価して偽の pass を作らないよう
+///    判定不能として `None` を返す。
 fn extract_source_ip(received: &str) -> Option<IpAddr> {
     let lower = received.to_ascii_lowercase();
     let from_len = lower.find(" by ").unwrap_or(received.len());
     let from_part = &received[..from_len];
 
-    // 一般的な形式: `from mail.example.com (mail.example.com [192.0.2.10]) by ...`
-    let mut rest = from_part;
-    while let Some(open) = rest.find('[') {
-        let after_open = &rest[open + 1..];
-        let Some(close) = after_open.find(']') else {
-            break;
-        };
-        if let Some(ip) = parse_ip_token(&after_open[..close]) {
-            return Some(ip);
-        }
-        rest = &after_open[close + 1..];
-    }
-
-    // ブラケットなしの括弧形式: `from host.example (192.0.2.10) by ...`
-    // `from` 直後のホスト名/HELO 名は送信者制御のため、括弧内だけを見る。
+    // 1. 括弧コメント内: `from host (host [192.0.2.10])` /
+    //    `from host (192.0.2.10)`。コメント外の名前は送信者制御のため見ない。
     let mut rest = from_part;
     while let Some(open) = rest.find('(') {
         let after_open = &rest[open + 1..];
         let Some(close) = after_open.find(')') else {
             break;
         };
-        for token in after_open[..close].split_whitespace() {
-            if let Some(ip) = parse_ip_token(token) {
+        let group = &after_open[..close];
+        if let Some(ip) = bracket_ip_in(group) {
+            return Some(ip);
+        }
+        let mut prev_token: Option<String> = None;
+        for token in group.split_whitespace() {
+            // `helo= [..]` と離れて書かれた申告値も拾わない。
+            if prev_token.as_deref() != Some("helo=") {
+                if let Some(ip) = parse_ip_token(token) {
+                    return Some(ip);
+                }
+            }
+            prev_token = Some(token.to_ascii_lowercase());
+        }
+        rest = &after_open[close + 1..];
+    }
+
+    // 2./3. コメント外のブラケット。
+    let helo_comment = has_helo_comment(from_part);
+    for (open, close) in bracket_spans_outside_parens(from_part) {
+        let Some(ip) = parse_ip_token(&from_part[open + 1..close]) else {
+            continue;
+        };
+        if is_helo_literal_position(from_part, open) && !helo_comment {
+            continue;
+        }
+        return Some(ip);
+    }
+    None
+}
+
+/// 括弧グループ内のブラケット IP を探す。`helo=[...]` の申告値は除く。
+fn bracket_ip_in(group: &str) -> Option<IpAddr> {
+    let mut rest = group;
+    while let Some(open) = rest.find('[') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find(']') else {
+            break;
+        };
+        let before = rest[..open].trim_end().to_ascii_lowercase();
+        if !before.ends_with("helo=") {
+            if let Some(ip) = parse_ip_token(&after_open[..close]) {
                 return Some(ip);
             }
         }
         rest = &after_open[close + 1..];
     }
     None
+}
+
+/// 括弧の外にある `[...]` の (開始, 終了) バイト位置を出現順に返す。
+fn bracket_spans_outside_parens(s: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut depth = 0usize;
+    let mut open: Option<usize> = None;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '[' if depth == 0 => {
+                if open.is_none() {
+                    open = Some(idx);
+                }
+            }
+            ']' if depth == 0 => {
+                if let Some(start) = open.take() {
+                    spans.push((start, idx));
+                }
+            }
+            _ => {}
+        }
+    }
+    spans
+}
+
+/// `from` 直後の最初のトークンが、バイト位置 `open` のアドレスリテラルか。
+fn is_helo_literal_position(from_part: &str, open: usize) -> bool {
+    let trimmed = from_part.trim_start();
+    let Some(after_from) = trimmed
+        .get(..4)
+        .filter(|head| head.eq_ignore_ascii_case("from"))
+        .and_then(|_| trimmed.get(4..))
+    else {
+        return false;
+    };
+    if !after_from.starts_with([' ', '\t']) {
+        return false;
+    }
+    let base = from_part.len() - trimmed.len();
+    base + 4 + (after_from.len() - after_from.trim_start().len()) == open
+}
+
+/// `(helo=...)` / `(HELO ...)` のように HELO 申告を併記するコメントがあるか。
+fn has_helo_comment(from_part: &str) -> bool {
+    let mut rest = from_part;
+    while let Some(open) = rest.find('(') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find(')') else {
+            break;
+        };
+        let group = after_open[..close].trim_start().to_ascii_lowercase();
+        if group.starts_with("helo") {
+            return true;
+        }
+        rest = &after_open[close + 1..];
+    }
+    false
 }
 
 fn parse_ip_token(token: &str) -> Option<IpAddr> {
@@ -1539,6 +1641,93 @@ mod tests {
             "from mail.example.com (mail.example.com [192.0.2.44]) by mx.example.net with ESMTPS",
         );
         assert_eq!(ip, Some("192.0.2.44".parse().expect("ip")));
+    }
+
+    #[test]
+    fn received_parser_prefers_comment_ip_over_helo_address_literal() {
+        // EHLO でアドレスリテラルを名乗った場合、Postfix は
+        // `from [申告IP] (unknown [実IP])` と記録する。`from` 直後の
+        // リテラルは送信者の申告であり、接続元はコメント内の実 IP。
+        let ip = extract_source_ip(
+            "from [203.0.113.99] (unknown [198.51.100.7]) by mx.example.net with ESMTP",
+        );
+        assert_eq!(ip, Some("198.51.100.7".parse().expect("ip")));
+    }
+
+    #[test]
+    fn received_parser_prefers_comment_ipv6_over_helo_literal() {
+        let ip = extract_source_ip(
+            "from [IPv6:2001:db8::99] (unknown [IPv6:2001:db8::7]) by mx.example.net",
+        );
+        assert_eq!(ip, Some("2001:db8::7".parse().expect("ip")));
+    }
+
+    #[test]
+    fn received_parser_ignores_helo_equals_literal_in_comment() {
+        // コメント内の `helo=[...]` は EHLO の申告値であり接続元ではない。
+        let ip = extract_source_ip(
+            "from mail.example.com (helo=[203.0.113.99]) (unknown [198.51.100.7]) by mx.example.net",
+        );
+        assert_eq!(ip, Some("198.51.100.7".parse().expect("ip")));
+    }
+
+    #[test]
+    fn received_parser_rejects_lone_helo_literal_without_comment() {
+        // EHLO リテラルの申告しか記録されていない Received からは
+        // 接続元を決められない。申告 IP で評価すると偽の pass を作るため
+        // 判定不能 (None) に倒す。
+        let ip = extract_source_ip("from [203.0.113.99] by mx.example.net with ESMTP");
+        assert_eq!(ip, None);
+    }
+
+    #[test]
+    fn helo_address_literal_cannot_forge_spf_pass() {
+        // 攻撃者は 198.51.100.7 から接続し、EHLO で sender.example の
+        // 正規サーバ 203.0.113.99 を名乗る。SPF は実接続元で評価され
+        // なければならないため結果は Fail になる。
+        let r = resolver(&[("sender.example", "v=spf1 ip4:203.0.113.99 -all")]);
+        let raw = "Return-Path: <bounce@sender.example>\r\nReceived: from [203.0.113.99] (unknown [198.51.100.7]) by mx.recipient.example\r\nFrom: Sender <sender@sender.example>\r\n\r\nbody\r\n";
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(
+            result.source_ip,
+            "198.51.100.7".parse::<IpAddr>().expect("ip")
+        );
+        assert_eq!(result.status, SpfVerificationStatus::Fail);
+    }
+
+    #[test]
+    fn received_parser_accepts_exim_rcvhost_bracket_after_name() {
+        // Exim は `from name [実IP] (helo=申告名)` と記録する。ホスト名の
+        // 後のブラケットは受信サーバが記録した実接続元。
+        let ip = extract_source_ip(
+            "from mail.example.com [192.0.2.10] (helo=other.example) by mx.example.net",
+        );
+        assert_eq!(ip, Some("192.0.2.10".parse().expect("ip")));
+    }
+
+    #[test]
+    fn received_parser_accepts_lone_literal_with_helo_comment() {
+        // Exim / CommuniGate は逆引き名が無い場合 `from [実IP] (helo=申告名)`
+        // と記録する。helo コメントを併記する形式では、`from` 直後の
+        // ブラケットはサーバ側の接続記録である。
+        let ip = extract_source_ip("from [192.0.2.10] (helo=mail.example.com) by mx.example.net");
+        assert_eq!(ip, Some("192.0.2.10".parse().expect("ip")));
+    }
+
+    #[test]
+    fn received_parser_extracts_bare_ip_in_parens() {
+        // Exchange 形式: `from host (192.0.2.10) by ...`
+        let ip = extract_source_ip("from mail.example.com (192.0.2.10) by mx.example.net");
+        assert_eq!(ip, Some("192.0.2.10".parse().expect("ip")));
+    }
+
+    #[test]
+    fn received_parser_extracts_qmail_parenthesized_ip() {
+        // qmail 形式: `from unknown (HELO host) (192.0.2.10) by ...`
+        let ip = extract_source_ip(
+            "from unknown (HELO mail.example.com) (192.0.2.10) by mx.example.net",
+        );
+        assert_eq!(ip, Some("192.0.2.10".parse().expect("ip")));
     }
 
     #[test]
