@@ -506,7 +506,17 @@ fn expand_macro_spec(
     let digits = if digit_start == idx {
         None
     } else {
-        let value = spec[digit_start..idx].parse::<usize>().map_err(|_| ())?;
+        // 桁指定は *DIGIT (RFC 7208 §7.1) で長さの上限が無い。usize に
+        // 収まらない巨大な値はパート数以上であることが確実で、「全
+        // パートを使う」と等価 (切り詰めはパート数で頭打ちになる)
+        // ため、飽和させて読み、parse 失敗でマクロ全体をエラーには
+        // しない。0 は従来どおり不正とする。
+        let mut value: usize = 0;
+        for byte in spec[digit_start..idx].bytes() {
+            value = value
+                .saturating_mul(10)
+                .saturating_add(usize::from(byte - b'0'));
+        }
         if value == 0 {
             return Err(());
         }
@@ -1169,10 +1179,8 @@ fn parse_host_mechanism(
     let (host, cidr) = if mechanism.starts_with(&format!("{kind}/")) {
         // strip_prefix('/') 済みの rest は cidr 本体。
         ("", Some(rest))
-    } else if let Some((host, cidr)) = rest.split_once('/') {
-        (host, Some(cidr))
     } else {
-        (rest, None)
+        split_domain_spec_cidr(rest)
     };
     let host = if host.is_empty() {
         default_domain.to_string()
@@ -1209,6 +1217,37 @@ fn parse_host_mechanism(
     let v4_prefix = parse_cidr(v4_cidr, 32)?;
     let v6_prefix = parse_cidr(v6_cidr, 128)?;
     Some((host, v4_prefix, v6_prefix))
+}
+
+/// domain-spec と dual-cidr-length の境界になる '/' を探して分割する。
+/// マクロ (`%{...}`) の内側の '/' は RFC 7208 §7.1 の区切り文字であり
+/// CIDR の区切りではないため、括弧内は読み飛ばす。素朴に最初の '/' で
+/// 割ると `a:%{l/}.example.net` のような正当なレコードで host が
+/// `%{l` に切断され、mechanism が評価不能 (中立) になる。`%%` は
+/// リテラルの '%' でマクロ開始ではない (expand_macros と同じ解釈)。
+/// 閉じ括弧の無いマクロは展開時にエラーになるため、残り全体を
+/// domain-spec として返す。
+fn split_domain_spec_cidr(rest: &str) -> (&str, Option<&str>) {
+    let bytes = rest.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos] == b'%' && bytes.get(pos + 1) == Some(&b'%') {
+            pos += 2;
+            continue;
+        }
+        if bytes[pos] == b'%' && bytes.get(pos + 1) == Some(&b'{') {
+            match rest[pos + 2..].find('}') {
+                Some(offset) => pos += 2 + offset + 1,
+                None => break,
+            }
+            continue;
+        }
+        if bytes[pos] == b'/' {
+            return (&rest[..pos], Some(&rest[pos + 1..]));
+        }
+        pos += 1;
+    }
+    (rest, None)
 }
 
 fn consume_lookup(lookups: &mut usize) -> bool {
@@ -2061,5 +2100,239 @@ mod tests {
         let raw = message("192.0.2.10", "bounce@sender.example");
         let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
         assert_eq!(result.status, SpfVerificationStatus::None);
+    }
+
+    // ===== 区切り文字 (',' '/' '_' '+' '-') × 前処理の干渉の回帰テスト =====
+    // '=' の誤判定修正 (is_modifier_term) に続く横断点検の固定化。
+    // ',' '_' '+' '-' は干渉なしを実測で確認し、'/' は a/mx の CIDR
+    // 分割との干渉を修正した (split_domain_spec_cidr)。
+
+    fn rfc_example_context() -> MacroContext {
+        // RFC 7208 §7.4 の例示条件: MAIL FROM = strong-bad@email.example.com,
+        // クライアント IP = 192.0.2.3。
+        MacroContext {
+            sender: "strong-bad@email.example.com".to_string(),
+            sender_local: "strong-bad".to_string(),
+            sender_domain: "email.example.com".to_string(),
+            ip: "192.0.2.3".parse().expect("ip"),
+            helo: None,
+        }
+    }
+
+    #[test]
+    fn rfc_7208_section_7_4_transformer_examples() {
+        // RFC 7208 §7.4 の公式例。transformer は「分割 → 反転 → 右端
+        // N 個」の順で適用される (%{d2r} = example.email、%{l1r-} =
+        // strong がその根拠)。
+        let context = rfc_example_context();
+        let r = resolver(&[]);
+        let expand = |spec: &str| expand_macros(spec, &context, "email.example.com", &r);
+        assert_eq!(expand("%{d2r}").expect("展開"), "example.email");
+        assert_eq!(expand("%{dr}").expect("展開"), "com.example.email");
+        assert_eq!(expand("%{d3}").expect("展開"), "email.example.com");
+        assert_eq!(expand("%{lr-}").expect("展開"), "bad.strong");
+        assert_eq!(expand("%{l1r-}").expect("展開"), "strong");
+        assert_eq!(expand("%{l1r+-}").expect("展開"), "strong");
+        assert_eq!(expand("%{lr}").expect("展開"), "strong-bad");
+        assert_eq!(expand("%{ir}").expect("展開"), "3.2.0.192");
+    }
+
+    #[test]
+    fn comma_delimiter_in_exists() {
+        let mut r = resolver(&[(
+            "sender.example",
+            "v=spf1 exists:%{l,}._spf.example.net -all",
+        )]);
+        r.a.insert(
+            "a.b._spf.example.net".to_string(),
+            vec!["192.0.2.1".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "a,b@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn slash_delimiter_in_exists() {
+        let mut r = resolver(&[(
+            "sender.example",
+            "v=spf1 exists:%{l/}._spf.example.net -all",
+        )]);
+        r.a.insert(
+            "a.b._spf.example.net".to_string(),
+            vec!["192.0.2.1".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "a/b@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn slash_delimiter_macro_in_a_mechanism() {
+        let mut r = resolver(&[("sender.example", "v=spf1 a:%{l/}.mail.example.net -all")]);
+        r.a.insert(
+            "a.b.mail.example.net".to_string(),
+            vec!["192.0.2.10".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "a/b@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn slash_delimiter_macro_in_a_mechanism_with_cidr() {
+        let mut r = resolver(&[("sender.example", "v=spf1 a:%{l/}.mail.example.net/24 -all")]);
+        r.a.insert(
+            "a.b.mail.example.net".to_string(),
+            vec!["192.0.2.99".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "a/b@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn slash_delimiter_macro_in_a_mechanism_no_match_fails() {
+        // 評価したうえで一致しない場合は、評価不能の中立ではなく通常の
+        // 不一致として後続の -all で fail になる ('=' 区切りの対照
+        // テスト exists_with_equals_delimiter_no_match_fails と同じ形)。
+        let mut r = resolver(&[("sender.example", "v=spf1 a:%{l/}.mail.example.net -all")]);
+        r.a.insert(
+            "a.b.mail.example.net".to_string(),
+            vec!["198.51.100.7".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "a/b@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Fail);
+    }
+
+    #[test]
+    fn macro_followed_by_cidr_in_a_mechanism_still_applies() {
+        // マクロの外側の '/' は従来どおり CIDR の区切りとして解釈する
+        // (括弧内だけを読み飛ばす)。A の結果 192.0.2.99 が /24 で
+        // クライアント 192.0.2.10 と一致する。
+        let mut r = resolver(&[("sender.example", "v=spf1 a:%{d}/24 -all")]);
+        r.a.insert(
+            "sender.example".to_string(),
+            vec!["192.0.2.99".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "bounce@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn slash_delimiter_macro_in_mx_mechanism() {
+        let mut r = resolver(&[("sender.example", "v=spf1 mx:%{l/}.mail.example.net -all")]);
+        r.mx.insert(
+            "a.b.mail.example.net".to_string(),
+            vec!["mx1.example.net".to_string()],
+        );
+        r.a.insert(
+            "mx1.example.net".to_string(),
+            vec!["192.0.2.10".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "a/b@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn slash_delimiter_in_include() {
+        let r = resolver(&[
+            ("sender.example", "v=spf1 include:%{l/}.example.net -all"),
+            ("a.b.example.net", "v=spf1 ip4:192.0.2.10 -all"),
+        ]);
+        let raw = message("192.0.2.10", "a/b@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn underscore_delimiter_in_exists() {
+        let mut r = resolver(&[(
+            "sender.example",
+            "v=spf1 exists:%{l_}._spf.example.net -all",
+        )]);
+        r.a.insert(
+            "a.b._spf.example.net".to_string(),
+            vec!["192.0.2.1".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "a_b@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn plus_delimiter_with_plus_qualifier() {
+        let mut r = resolver(&[(
+            "sender.example",
+            "v=spf1 +exists:%{l+}._spf.example.net -all",
+        )]);
+        r.a.insert(
+            "user.tag._spf.example.net".to_string(),
+            vec!["192.0.2.1".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "user+tag@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn minus_delimiter_with_minus_qualifier() {
+        // '-' qualifier は mechanism の一致時に fail を返す。区切り '-'
+        // のマクロと qualifier が干渉しないことの確認 (A あり → Fail)。
+        let mut r = resolver(&[(
+            "sender.example",
+            "v=spf1 -exists:%{l-}._spf.example.net ~all",
+        )]);
+        r.a.insert(
+            "strong.bad._spf.example.net".to_string(),
+            vec!["192.0.2.1".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "strong-bad@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Fail);
+    }
+
+    #[test]
+    fn uppercase_macro_with_delimiters() {
+        let context = rfc_example_context();
+        let r = resolver(&[]);
+        let expand = |spec: &str| expand_macros(spec, &context, "email.example.com", &r);
+        // 区切りで消費された '+' はエスケープ対象として残らない。
+        assert_eq!(expand("%{L+}").expect("展開"), "strong-bad");
+        assert_eq!(expand("%{L-}").expect("展開"), "strong.bad");
+        assert_eq!(expand("%{D2r}").expect("展開"), "example.email");
+    }
+
+    #[test]
+    fn combined_equals_and_minus_delimiters() {
+        let context = MacroContext {
+            sender: "a=b-c@sender.example".to_string(),
+            sender_local: "a=b-c".to_string(),
+            sender_domain: "sender.example".to_string(),
+            ip: "192.0.2.3".parse().expect("ip"),
+            helo: None,
+        };
+        let r = resolver(&[]);
+        assert_eq!(
+            expand_macros("%{l=-}", &context, "sender.example", &r).expect("展開"),
+            "a.b.c"
+        );
+        assert!(!is_modifier_term("exists:%{l=-}._spf.example.net"));
+    }
+
+    #[test]
+    fn huge_digit_transformer_uses_all_parts() {
+        let context = rfc_example_context();
+        let r = resolver(&[]);
+        let expanded = expand_macros(
+            "%{d99999999999999999999999999}",
+            &context,
+            "email.example.com",
+            &r,
+        );
+        assert_eq!(expanded.expect("展開"), "email.example.com");
     }
 }
