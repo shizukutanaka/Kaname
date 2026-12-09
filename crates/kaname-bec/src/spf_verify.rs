@@ -263,6 +263,8 @@ fn extract_helo_domain(received: &str) -> Option<String> {
 /// SPF マクロ (`%{...}`) を RFC 7208 §7.2/§7.3 に従って展開する。
 /// `%{p}` は forward-confirmed な逆引き名のみに展開し、
 /// `exp` 専用の c/r/t は未対応として呼び出し側で中立に倒す。
+/// 展開結果はすべて domain-spec として DNS 照会に使われるため、末尾で
+/// §7.3 の253文字切り詰めを適用する。
 fn expand_macros(
     input: &str,
     context: &MacroContext,
@@ -306,7 +308,24 @@ fn expand_macros(
         out.push_str(&replacement);
         pos = end + 1;
     }
-    Ok(out)
+    Ok(truncate_expanded_domain(out))
+}
+
+/// RFC 7208 §7.3: マクロ展開の結果をドメイン名の照会に使う場合、展開後の
+/// ドメイン名が253文字を超えたら、総長が253文字以下になるまで左側の
+/// ラベルを (後続のドットごと) 順に取り除く。ラベルの途中では切らない。
+/// 長さはバイト数で数える (ASCII のドメイン名では文字数と一致し、
+/// DNS のオクテット上限に対しても安全側に倒れる)。ドットが無い単一
+/// ラベルは §7.3 の手順では取り除けないため、そのまま返す。
+fn truncate_expanded_domain(name: String) -> String {
+    let mut name = name;
+    while name.len() > 253 {
+        let Some(dot) = name.find('.') else {
+            break;
+        };
+        name.drain(..=dot);
+    }
+    name
 }
 
 fn expand_macro_spec(
@@ -1520,6 +1539,73 @@ mod tests {
             "from mail.example.com (mail.example.com [192.0.2.44]) by mx.example.net with ESMTPS",
         );
         assert_eq!(ip, Some("192.0.2.44".parse().expect("ip")));
+    }
+
+    #[test]
+    fn exists_macro_domain_exactly_253_is_not_truncated() {
+        // 展開後がちょうど253文字なら §7.3 の切り詰めは働かず、そのまま照会する。
+        let local = "a".repeat(236);
+        let expanded = format!("{local}._spf.example.net");
+        assert_eq!(expanded.len(), 253);
+        let mut r = resolver(&[("sender.example", "v=spf1 exists:%{l}._spf.example.net -all")]);
+        r.a.insert(expanded, vec!["192.0.2.1".parse().expect("ip")]);
+        let raw = message("192.0.2.10", &format!("{local}@sender.example"));
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn exists_macro_domain_over_253_drops_leftmost_label() {
+        // 展開後が254文字なら、左端のラベル (と後続のドット) を1つ取り除いて
+        // 252文字にしてから照会する。切り詰めが無ければ未登録の254文字の
+        // 名前を引いて一致しない。
+        let local = format!("b.{}", "a".repeat(235));
+        let truncated = format!("{}._spf.example.net", "a".repeat(235));
+        assert_eq!(truncated.len(), 252);
+        let mut r = resolver(&[("sender.example", "v=spf1 exists:%{l}._spf.example.net -all")]);
+        r.a.insert(truncated, vec!["192.0.2.1".parse().expect("ip")]);
+        let raw = message("192.0.2.10", &format!("{local}@sender.example"));
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn exists_macro_domain_drops_successive_labels_until_within_253() {
+        // 1つ取り除いても253文字を超える場合は、収まるまで左端のラベルを
+        // 順に取り除く (256文字 → 254文字 → 252文字)。
+        let local = format!("c.d.{}", "a".repeat(235));
+        let truncated = format!("{}._spf.example.net", "a".repeat(235));
+        let mut r = resolver(&[("sender.example", "v=spf1 exists:%{l}._spf.example.net -all")]);
+        r.a.insert(truncated, vec!["192.0.2.1".parse().expect("ip")]);
+        let raw = message("192.0.2.10", &format!("{local}@sender.example"));
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn exists_macro_domain_truncation_respects_label_boundary() {
+        // ラベルの途中で切ってはいけない。240文字の単一ラベルが先頭にある
+        // 257文字の名前は、ラベルごと取り除いて "_spf.example.net" になる。
+        let local = "a".repeat(240);
+        let mut r = resolver(&[("sender.example", "v=spf1 exists:%{l}._spf.example.net -all")]);
+        r.a.insert(
+            "_spf.example.net".to_string(),
+            vec!["192.0.2.1".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", &format!("{local}@sender.example"));
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn truncate_expanded_domain_keeps_single_overlong_label() {
+        // ドットの無い単一ラベルは §7.3 の手順 (ラベルと後続のドットの除去)
+        // では縮められないため、そのまま返す。253文字以下も不変。
+        let single = "a".repeat(300);
+        assert_eq!(truncate_expanded_domain(single.clone()), single);
+        let exact = format!("{}.example.net", "a".repeat(241));
+        assert_eq!(exact.len(), 253);
+        assert_eq!(truncate_expanded_domain(exact.clone()), exact);
     }
 
     #[test]
