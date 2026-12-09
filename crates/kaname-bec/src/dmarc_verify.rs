@@ -65,19 +65,15 @@ pub fn verify_message(
         };
         candidates.push(parent.to_string());
     }
-    let mut found = None;
-    let mut found_on_exact_domain = false;
+    let mut found: Option<(bool, String)> = None;
+    let mut multiple_found = false;
     let mut searched = Vec::new();
-    for domain in candidates {
+    for domain in &candidates {
         let name = format!("_dmarc.{domain}");
         searched.push(name.clone());
-        match resolver.lookup_txt(&name) {
-            Ok(records) => {
-                found_on_exact_domain = domain == from_domain;
-                found = Some(records);
-                break;
-            }
-            Err(DkimResolveError::NotFound) => {}
+        let records = match resolver.lookup_txt(&name) {
+            Ok(records) => records,
+            Err(DkimResolveError::NotFound) => continue,
             Err(DkimResolveError::Temporary(_)) => {
                 return Some(DmarcVerification {
                     status: DmarcVerificationStatus::Unknown,
@@ -86,9 +82,38 @@ pub fn verify_message(
                     detail: "DMARC レコードの DNS 参照に失敗しました".to_string(),
                 });
             }
+        };
+        // RFC 7489 §6.6.3 手順2: バージョンタグで DMARC レコードだけに絞る。
+        let dmarc_records: Vec<&str> = records
+            .iter()
+            .map(String::as_str)
+            .filter(|r| is_dmarc_record(r))
+            .collect();
+        match dmarc_records.as_slice() {
+            [record] => {
+                found = Some((*domain == from_domain, (*record).to_string()));
+                break;
+            }
+            // 手順3: 絞った後に集合が空なら、組織ドメイン側 (親) を引き直す。
+            // TXT 自体があっても DMARC レコードが無ければ打ち切らない。
+            [] => {}
+            // 手順5: 残った集合が複数なら発見は終わり、DMARC 処理は
+            // 適用しない (親にも進まない)。
+            _ => {
+                multiple_found = true;
+                break;
+            }
         }
     }
-    let Some(records) = found else {
+    if multiple_found {
+        return Some(DmarcVerification {
+            status: DmarcVerificationStatus::None,
+            from_domain,
+            policy: "none".to_string(),
+            detail: "DMARC レコードが複数あるためポリシーを適用しません".to_string(),
+        });
+    }
+    let Some((found_on_exact_domain, record)) = found else {
         return Some(DmarcVerification {
             status: DmarcVerificationStatus::None,
             from_domain,
@@ -96,44 +121,32 @@ pub fn verify_message(
             detail: format!("{} に DMARC レコードがありません", searched.join(" / ")),
         });
     };
-    let records: Vec<&str> = records
-        .iter()
-        .map(String::as_str)
-        .filter(|r| {
-            r.trim_start()
-                .get(..8)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("v=dmarc1"))
-        })
-        .collect();
-    let [record] = records.as_slice() else {
-        return Some(DmarcVerification {
-            status: DmarcVerificationStatus::Unknown,
-            from_domain,
-            policy: "unknown".to_string(),
-            detail: "DMARC レコードが0件または複数あります".to_string(),
-        });
-    };
 
     let mut policy = None;
     let mut subdomain_policy = None;
-    let mut adkim_relaxed = true;
-    let mut aspf_relaxed = true;
-    let mut pct = 100u8;
+    let mut adkim_relaxed = None;
+    let mut aspf_relaxed = None;
+    let mut pct = None;
     for part in record.split(';') {
         let Some((key, value)) = part.split_once('=') else {
             continue;
         };
         let key = key.trim().to_ascii_lowercase();
         let value = value.trim().to_ascii_lowercase();
+        // RFC 7489 §6.4 の ABNF では各タグは最大1回までで重複は文法外。
+        // 消費するタグは全て最初の出現を優先し、後続の重複は無視する。
         match key.as_str() {
             "p" if policy.is_none() => policy = Some(value),
             "sp" if subdomain_policy.is_none() => subdomain_policy = Some(value),
-            "adkim" => adkim_relaxed = value != "s",
-            "aspf" => aspf_relaxed = value != "s",
-            "pct" => pct = value.parse().unwrap_or(100),
+            "adkim" if adkim_relaxed.is_none() => adkim_relaxed = Some(value != "s"),
+            "aspf" if aspf_relaxed.is_none() => aspf_relaxed = Some(value != "s"),
+            "pct" if pct.is_none() => pct = Some(parse_pct(&value)),
             _ => {}
         }
     }
+    let adkim_relaxed = adkim_relaxed.unwrap_or(true);
+    let aspf_relaxed = aspf_relaxed.unwrap_or(true);
+    let pct = pct.unwrap_or(100);
     let policy = policy?;
     // 親ドメインのレコードをサブドメインへ適用するときは sp= が優先される。
     let policy = if found_on_exact_domain {
@@ -222,6 +235,36 @@ pub fn verify_message(
         policy,
         detail,
     })
+}
+
+/// RFC 7489 §6.6.3 手順2の「DMARC レコードか」の判定。
+///
+/// §6.3: v タグはリストの先頭でなければならず、値は "DMARC1" と正確に
+/// 一致しなければレコード全体を無視する。§6.4 の ABNF は "=" の前後の
+/// 空白を許すため、先頭タグを key=value として解釈して比較する
+/// (先頭の prefix 一致では "DMARC12" のような値まで受理してしまう)。
+fn is_dmarc_record(record: &str) -> bool {
+    let first = record.split(';').next().unwrap_or("");
+    let Some((key, value)) = first.split_once('=') else {
+        return false;
+    };
+    key.trim().eq_ignore_ascii_case("v") && value.trim().eq_ignore_ascii_case("dmarc1")
+}
+
+/// RFC 7489 §6.3 の pct (0〜100 の整数、既定値 100) の解釈。
+///
+/// §6.4 の ABNF は 1*3DIGIT のみを許す。形式外・範囲外の値は構文
+/// エラーとして、§6.3 の「構文エラーは既定値で読み替える」に従い
+/// 100 に倒す。
+fn parse_pct(value: &str) -> u8 {
+    if value.is_empty() || value.len() > 3 || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return 100;
+    }
+    value
+        .parse::<u8>()
+        .ok()
+        .filter(|&v| v <= 100)
+        .unwrap_or(100)
 }
 
 fn aligned(domain: &str, from_domain: &str, relaxed: bool) -> bool {
@@ -411,6 +454,8 @@ mod tests {
 
     #[test]
     fn multibyte_prefix_does_not_panic_and_is_not_dmarc() {
+        // バージョンタグとして解釈できないレコードは §6.6.3 手順2で
+        // 捨てられ、集合が空になるため「レコード無し」になる (panic しない)。
         let r = verify_message(
             &Resolver("あabcあ v=DMARC1; p=reject"),
             &raw("a@example.com"),
@@ -418,7 +463,205 @@ mod tests {
             None,
         );
         let r = r.expect("dmarc result");
-        assert_eq!(r.status, DmarcVerificationStatus::Unknown);
-        assert_eq!(r.detail, "DMARC レコードが0件または複数あります");
+        assert_eq!(r.status, DmarcVerificationStatus::None);
+        assert_eq!(r.detail, "_dmarc.example.com に DMARC レコードがありません");
+    }
+
+    // --- 所見2: バージョン値の完全一致 (RFC 7489 §6.3 / §6.4) ---
+
+    #[test]
+    fn version_value_dmarc12_is_not_a_dmarc_record() {
+        let r = verify_message(
+            &Resolver("v=DMARC12; p=reject"),
+            &raw("a@example.com"),
+            &[],
+            Some(&spf("other.example", SpfVerificationStatus::Fail)),
+        );
+        assert_eq!(r.map(|x| x.status), Some(DmarcVerificationStatus::None));
+    }
+
+    #[test]
+    fn version_value_with_suffix_is_not_a_dmarc_record() {
+        let r = verify_message(
+            &Resolver("v=DMARC1x; p=reject"),
+            &raw("a@example.com"),
+            &[],
+            Some(&spf("other.example", SpfVerificationStatus::Fail)),
+        );
+        assert_eq!(r.map(|x| x.status), Some(DmarcVerificationStatus::None));
+    }
+
+    #[test]
+    fn version_tag_allows_whitespace_around_equals() {
+        // §6.4 の ABNF (dmarc-version) は "=" の前後の *WSP を許す。
+        let r = verify_message(
+            &Resolver("v = DMARC1; p=reject"),
+            &raw("a@example.com"),
+            &[],
+            Some(&spf("other.example", SpfVerificationStatus::Fail)),
+        );
+        let r = r.expect("dmarc result");
+        assert_eq!(r.status, DmarcVerificationStatus::Fail);
+        assert_eq!(r.policy, "reject");
+    }
+
+    // --- 所見3: 発見手順 (RFC 7489 §6.6.3) ---
+
+    struct NonDmarcTxtAtExact;
+    impl DkimKeyResolver for NonDmarcTxtAtExact {
+        fn lookup_txt(&self, name: &str) -> Result<Vec<String>, DkimResolveError> {
+            match name {
+                "_dmarc.mail.example.com" => {
+                    Ok(vec!["google-site-verification=abc123".to_string()])
+                }
+                "_dmarc.example.com" => Ok(vec!["v=DMARC1; p=reject; sp=none".to_string()]),
+                _ => Err(DkimResolveError::NotFound),
+            }
+        }
+    }
+
+    #[test]
+    fn non_dmarc_txt_at_exact_domain_falls_through_to_parent() {
+        // §6.6.3 手順2〜3: バージョンで捨てた後に集合が空なら
+        // 組織ドメイン (ここでは親) を引き直す。
+        let r = verify_message(
+            &NonDmarcTxtAtExact,
+            &raw("a@mail.example.com"),
+            &[],
+            Some(&spf("other.example", SpfVerificationStatus::Fail)),
+        );
+        let r = r.expect("dmarc result");
+        assert_eq!(r.status, DmarcVerificationStatus::Fail);
+        assert_eq!(r.policy, "none");
+    }
+
+    struct TwoRecords;
+    impl DkimKeyResolver for TwoRecords {
+        fn lookup_txt(&self, name: &str) -> Result<Vec<String>, DkimResolveError> {
+            if name == "_dmarc.example.com" {
+                Ok(vec![
+                    "v=DMARC1; p=reject".to_string(),
+                    "v=DMARC1; p=none".to_string(),
+                ])
+            } else {
+                Err(DkimResolveError::NotFound)
+            }
+        }
+    }
+
+    #[test]
+    fn multiple_dmarc_records_apply_no_policy() {
+        // §6.6.3 手順5: 残った集合が複数なら DMARC 処理を適用しない。
+        let r = verify_message(
+            &TwoRecords,
+            &raw("a@example.com"),
+            &[],
+            Some(&spf("other.example", SpfVerificationStatus::Fail)),
+        );
+        assert_eq!(r.map(|x| x.status), Some(DmarcVerificationStatus::None));
+    }
+
+    struct MultipleAtSub;
+    impl DkimKeyResolver for MultipleAtSub {
+        fn lookup_txt(&self, name: &str) -> Result<Vec<String>, DkimResolveError> {
+            match name {
+                "_dmarc.sub.example.com" => Ok(vec![
+                    "v=DMARC1; p=reject".to_string(),
+                    "v=DMARC1; p=none".to_string(),
+                ]),
+                "_dmarc.example.com" => Ok(vec!["v=DMARC1; p=reject".to_string()]),
+                _ => Err(DkimResolveError::NotFound),
+            }
+        }
+    }
+
+    #[test]
+    fn multiple_records_at_exact_domain_stop_discovery() {
+        // From ドメインで複数が見つかったら発見はそこで終わり、
+        // 親の有効なレコードには進まない (§6.6.3 手順5)。
+        let r = verify_message(
+            &MultipleAtSub,
+            &raw("a@sub.example.com"),
+            &[],
+            Some(&spf("other.example", SpfVerificationStatus::Fail)),
+        );
+        assert_eq!(r.map(|x| x.status), Some(DmarcVerificationStatus::None));
+    }
+
+    // --- 所見4: 重複タグは最初の出現を優先する ---
+
+    #[test]
+    fn duplicate_pct_first_occurrence_wins() {
+        let r = verify_message(
+            &Resolver("v=DMARC1; p=reject; pct=50; pct=100"),
+            &raw("a@example.com"),
+            &[],
+            Some(&spf("other.example", SpfVerificationStatus::Fail)),
+        );
+        assert_eq!(r.map(|x| x.status), Some(DmarcVerificationStatus::Unknown));
+    }
+
+    #[test]
+    fn duplicate_adkim_first_occurrence_wins() {
+        let r = verify_message(
+            &Resolver("v=DMARC1; p=reject; adkim=s; adkim=r"),
+            &raw("a@example.com"),
+            &[dkim("mail.example.com", DkimVerificationStatus::Pass)],
+            Some(&spf("other.example", SpfVerificationStatus::Fail)),
+        );
+        assert_eq!(r.map(|x| x.status), Some(DmarcVerificationStatus::Fail));
+    }
+
+    #[test]
+    fn duplicate_policy_first_occurrence_wins() {
+        let r = verify_message(
+            &Resolver("v=DMARC1; p=none; p=reject"),
+            &raw("a@example.com"),
+            &[],
+            Some(&spf("other.example", SpfVerificationStatus::Fail)),
+        );
+        let r = r.expect("dmarc result");
+        assert_eq!(r.status, DmarcVerificationStatus::Fail);
+        assert_eq!(r.policy, "none");
+    }
+
+    // --- 所見5: pct の形式外・範囲外は既定値 100 (RFC 7489 §6.3) ---
+
+    #[test]
+    fn invalid_pct_falls_back_to_default_100() {
+        for record in [
+            "v=DMARC1; p=reject; pct=abc",
+            "v=DMARC1; p=reject; pct=+50",
+            "v=DMARC1; p=reject; pct=",
+        ] {
+            let r = verify_message(
+                &Resolver(record),
+                &raw("a@example.com"),
+                &[],
+                Some(&spf("other.example", SpfVerificationStatus::Fail)),
+            );
+            let r = r.expect("dmarc result");
+            assert_eq!(r.status, DmarcVerificationStatus::Fail, "record: {record}");
+            assert_eq!(r.policy, "reject", "record: {record}");
+        }
+    }
+
+    #[test]
+    fn out_of_range_pct_falls_back_to_default_100() {
+        for record in [
+            "v=DMARC1; p=reject; pct=101",
+            "v=DMARC1; p=reject; pct=256",
+            "v=DMARC1; p=reject; pct=999",
+        ] {
+            let r = verify_message(
+                &Resolver(record),
+                &raw("a@example.com"),
+                &[],
+                Some(&spf("other.example", SpfVerificationStatus::Fail)),
+            );
+            let r = r.expect("dmarc result");
+            assert_eq!(r.status, DmarcVerificationStatus::Fail, "record: {record}");
+            assert_eq!(r.policy, "reject", "record: {record}");
+        }
     }
 }
