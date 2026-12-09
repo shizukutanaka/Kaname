@@ -653,6 +653,27 @@ fn evaluate_domain(
     result
 }
 
+/// term が modifier (name "=" value) かどうかを RFC 7208 の文法で判定する。
+///
+/// modifier の name は ALPHA で始まり、ALPHA / DIGIT / "-" / "_" / "." の
+/// みで構成される (§5 の redirection / explanation、§6 の
+/// unknown-modifier)。mechanism term で '=' が現れるのは domain-spec 内の
+/// マクロの区切り文字としてのみで、その場合は ':' や "%{" が先行する
+/// ため、最初の '=' より前が name の形になることはない。qualifier 付きの
+/// term は directive であり modifier ではない。
+fn is_modifier_term(term: &str) -> bool {
+    if term.starts_with(['+', '-', '~', '?']) {
+        return false;
+    }
+    let Some(eq) = term.find('=') else {
+        return false;
+    };
+    let name = &term[..eq];
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_record(
     resolver: &dyn DkimKeyResolver,
@@ -677,8 +698,14 @@ fn evaluate_record(
             redirect = Some(target.to_string());
             continue;
         }
-        // exp= などの未使用 modifier は評価結果を変えない。
-        if lower.contains('=') && !lower.starts_with(['+', '-', '~', '?']) {
+        // exp= や未知の modifier は評価結果を変えないため読み飛ばす。
+        // ただし '=' を含む term が全て modifier ではない。mechanism の
+        // domain-spec 内では '=' は正規のマクロ区切り文字 (RFC 7208
+        // §7.1) であり、`exists:%{l=}...` のような term を modifier と
+        // 誤判定して読み飛ばすと、一致するはずの mechanism が評価され
+        // ずに後続の -all で誤 fail になる。modifier は文法上
+        // name "=" value の形で、'=' は name の直後にだけ来る。
+        if is_modifier_term(&lower) {
             continue;
         }
 
@@ -1686,6 +1713,95 @@ mod tests {
             vec!["192.0.2.1".parse().expect("ip")],
         );
         let raw = message("192.0.2.10", "user+tag@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn modifier_term_classification_follows_rfc_grammar() {
+        // modifier は name "=" value の形 (RFC 7208 §5・§6)。name は
+        // ALPHA で始まり ALPHA / DIGIT / "-" / "_" / "." のみ。
+        assert!(is_modifier_term("exp=why.example.net"));
+        assert!(is_modifier_term("foo.bar_1-baz=qux"));
+        // modifier の value 側にマクロ区切り '=' があっても modifier。
+        assert!(is_modifier_term("foo=%{l=}"));
+        // mechanism の domain-spec 内のマクロ区切り '=' は modifier ではない。
+        assert!(!is_modifier_term("exists:%{l=}._spf.example.net"));
+        assert!(!is_modifier_term("a:%{l=}.mail.example.net"));
+        // qualifier 付きは directive であり modifier ではない。
+        assert!(!is_modifier_term("-exists:%{l=}._spf.example.net"));
+        assert!(!is_modifier_term("ip4:192.0.2.0/24"));
+        assert!(!is_modifier_term("all"));
+    }
+
+    #[test]
+    fn exists_with_equals_delimiter_macro_matches() {
+        // '=' は RFC 7208 §7.1 の正規のマクロ区切り文字。区切り '=' を
+        // 含む無修飾 mechanism term を modifier と誤判定して読み飛ばすと、
+        // 一致するはずの exists が評価されず -all で誤 fail になる。
+        let mut r = resolver(&[(
+            "sender.example",
+            "v=spf1 exists:%{l=}._spf.example.net -all",
+        )]);
+        r.a.insert(
+            "bounce._spf.example.net".to_string(),
+            vec!["192.0.2.1".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "bounce@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn exists_with_equals_delimiter_splits_local_part() {
+        // 区切り '=' が実際にローカル部を分割するケース (BATV 等)。
+        let mut r = resolver(&[(
+            "sender.example",
+            "v=spf1 exists:%{l=}._spf.example.net -all",
+        )]);
+        r.a.insert(
+            "foo.bar._spf.example.net".to_string(),
+            vec!["192.0.2.1".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "foo=bar@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn equals_delimiter_macro_in_a_mechanism_matches() {
+        // exists 以外の mechanism の domain-spec でも同型 (':' の後に
+        // マクロ区切り '=' が来る形は全て modifier ではない)。
+        let mut r = resolver(&[("sender.example", "v=spf1 a:%{l=}.mail.example.net -all")]);
+        r.a.insert(
+            "bounce.mail.example.net".to_string(),
+            vec!["192.0.2.10".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "bounce@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn exists_with_equals_delimiter_no_match_fails() {
+        // 評価したうえで一致しない場合は、読み飛ばしではなく通常の
+        // 不一致として後続の -all で fail になる (中立にはならない)。
+        let r = resolver(&[(
+            "sender.example",
+            "v=spf1 exists:%{l=}._spf.example.net -all",
+        )]);
+        let raw = message("192.0.2.10", "bounce@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Fail);
+    }
+
+    #[test]
+    fn unknown_modifier_is_still_ignored() {
+        // 未知 modifier の読み飛ばし (寛容さ) は維持する。value 側に
+        // マクロ区切り '=' を含む modifier も、最初の '=' の前が
+        // name の形であれば modifier として読み飛ばす。
+        let r = resolver(&[("sender.example", "v=spf1 foo=%{l=} ip4:192.0.2.0/24 -all")]);
+        let raw = message("192.0.2.10", "bounce@sender.example");
         let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
         assert_eq!(result.status, SpfVerificationStatus::Pass);
     }
