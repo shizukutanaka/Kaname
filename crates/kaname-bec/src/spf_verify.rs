@@ -510,7 +510,16 @@ fn expand_macro_spec(
         // 収まらない巨大な値はパート数以上であることが確実で、「全
         // パートを使う」と等価 (切り詰めはパート数で頭打ちになる)
         // ため、飽和させて読み、parse 失敗でマクロ全体をエラーには
-        // しない。0 は従来どおり不正とする。
+        // しない。
+        // 値 0 はエラーとする。RFC 7208 §7.3 は「DIGIT が指定された
+        // 場合、その値は nonzero でなければならない (MUST)」と定め、
+        // 全パートを使うのは桁指定が無い場合と指定がパート数を超える
+        // 場合だけで、0 の展開は仕様に存在しない。参照実装でも
+        // libspf2 はコンパイルエラー (SPF_E_BIG_SUBDOM)、James jspf は
+        // PermError ("Digit transformer must be non-zero") と、意図的
+        // にエラーを選んでいる。pyspf は検査を持たず、スライス式の
+        // 副産物で先頭ドット付きの壊れた名前を返すだけなので倣わない
+        // (詳細は zero_digit_transformer_is_an_error テスト)。
         let mut value: usize = 0;
         for byte in spec[digit_start..idx].bytes() {
             value = value
@@ -2334,5 +2343,53 @@ mod tests {
             &r,
         );
         assert_eq!(expanded.expect("展開"), "email.example.com");
+    }
+
+    #[test]
+    fn zero_digit_transformer_is_an_error() {
+        // RFC 7208 §7.3: DIGIT が指定された場合、その値は nonzero で
+        // なければならない (MUST)。全パートを使うのは「桁指定なし」
+        // と「指定がパート数を超える」場合だけで、値 0 の展開は仕様に
+        // 存在しないため、%{d0} を含むレコードは正当なレコードでは
+        // なく、エラー (= 評価は中立) が正しい。libspf2 はコンパイル
+        // エラー (SPF_E_BIG_SUBDOM)、James jspf は PermError と同じ
+        // 判断。pyspf は検査が無く、内部のスライス式の副産物で
+        // '.example.com' のような先頭ドット付きの壊れた名前や空文字列
+        // を返すが、意図的な「全パート」扱いではないため倣わない。
+        let context = rfc_example_context();
+        let r = resolver(&[]);
+        let expand = |spec: &str| expand_macros(spec, &context, "email.example.com", &r);
+        for spec in [
+            "%{d0}",
+            "%{d00}",
+            "%{d0r}",
+            "%{l0}",
+            "%{i0}",
+            "%{D0}",
+            "%{d00000000000000000000000000}",
+        ] {
+            assert!(expand(spec).is_err(), "{spec} はエラーになるべき");
+        }
+        // 先行ゼロ自体は禁止されておらず、値が nonzero なら有効。
+        assert_eq!(expand("%{d01}").expect("展開"), "com");
+        assert_eq!(expand("%{d0001}").expect("展開"), "com");
+    }
+
+    #[test]
+    fn zero_digit_transformer_does_not_match() {
+        // %{d0} を仮に「全パート」として展開すれば exists が一致して
+        // pass になるレコードでも、仕様違反のマクロからは一致を作ら
+        // ず、中立に倒れることを固定する。
+        let mut r = resolver(&[(
+            "sender.example",
+            "v=spf1 exists:%{d0}._spf.example.net -all",
+        )]);
+        r.a.insert(
+            "sender.example._spf.example.net".to_string(),
+            vec!["192.0.2.1".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "foo@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Neutral);
     }
 }
