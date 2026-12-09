@@ -170,7 +170,14 @@ fn parse_instance(value: &str) -> Option<u32> {
     let first = value.split(';').next()?;
     let (name, value) = first.trim().split_once('=')?;
     if name.trim().eq_ignore_ascii_case("i") {
-        value.trim().parse::<u32>().ok().filter(|i| *i > 0)
+        let value = value.trim();
+        // instance 番号は数字のみ (RFC 8617)。Rust の parse は先行 '+' を
+        // 黙って受理してしまうため、数字だけの値か先に確認する
+        // (DKIM の l=/t=/x= と同じ型の欠陥)。
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        value.parse::<u32>().ok().filter(|i| *i > 0)
     } else {
         None
     }
@@ -201,15 +208,18 @@ mod tests {
 
     // RSA 1024bit のテスト専用鍵に対応する公開鍵レコード。署名値は
     // この公開鍵に対応するテスト秘密鍵でメッセージ固定値へ署名したもの。
-    const ARC_RSA_RECORD: &str = "v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC/h+k/gzp/IV5f+C2W69OFXY+u/h9vGU2V9NHAIQB/LNJjdnbxVK7eTjHIAaflxMq95SWc6EQDNbl2TQuwH+tYL47AuriHmb/tImUDc5w9g6c2XYExC9V1NM12jE/xBGqRBlc9LimUP1JNah0bPxGyluYRkpvB4vH0+TOm0iYMHQIDAQAB";
-    const EMPTY_BODY_SHA256: &str = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+    // フィクスチャは独立実装の署名器 (Python + openssl) で生成した。
+    // bh= は simple 正規化の空本文 = 単一 CRLF の SHA-256
+    // (RFC 6376 §3.4.3 が印字している値)。
+    const ARC_RSA_RECORD: &str = "v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC9469T+SbwhAgJdAbsdutVJawBf8DcgoV5h2jIqnU9Pu9YeWIJpXWbAS8Np+YXknATabgcqXELWrbwQI+d2NkocNxYLe4mmuaCWyS3C06SI8UkRSGSCLjYkcNSGrcnszERQds4VNX4nrHdfx8yr0JhlbB1UtLIEszTPa0NLseosQIDAQAB";
+    const EMPTY_BODY_SIMPLE_SHA256: &str = "frcCV1k9oG9oKj3dpUqdJg1PxRT2RSN/XKdLCPjaYaY=";
     const INVALID_SHA256: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-    const NEWEST_AMS_SIGNATURE: &str = "WJij5fOQdMb3Hhko6YPynMtsJyojfpQK0RUFjelUpDJ+yejBSNQGe1TE7ApbTSHIEjevW+WAiHjPuEpCEQu8cnyA2b9xyR6UfZQ1TAzQDc4uHEBhyDKrGanCbUxhim+H9KXQKfGI+KgLS5R8rnHXlrtEGQaXAlBTwGgKGgeUtJQ=";
+    const NEWEST_AMS_SIGNATURE: &str = "ZjBQdVXZxn9q0YqpGElPWN/ho5eYiFUQzbhGFdUlmYAOoVK/+iMee9wzmHCvINHzcJVH7KFs5W8Ml5S5HpvCKRN/SypUt97YFpnXJOEN512emdhfR91VNHZcWd93SfYqLaZM2TSOK/7vKT3/Xgs3BXXfTSXG18vUORPEWd4Kv9E=";
 
     fn two_instance_arc_message() -> String {
         format!(
             "ARC-Authentication-Results: i=2; mx.example.net; none\r\n\
-             ARC-Message-Signature: i=2; a=rsa-sha256; c=simple/simple; d=example.net; s=arcsel; h=from; bh={EMPTY_BODY_SHA256}; b={NEWEST_AMS_SIGNATURE}\r\n\
+             ARC-Message-Signature: i=2; a=rsa-sha256; c=simple/simple; d=example.net; s=arcsel; h=from; bh={EMPTY_BODY_SIMPLE_SHA256}; b={NEWEST_AMS_SIGNATURE}\r\n\
              ARC-Seal: i=2; a=rsa-sha256; cv=pass; d=example.net; s=arcsel; b=AAAA\r\n\
              ARC-Authentication-Results: i=1; mx.example.net; none\r\n\
              ARC-Message-Signature: i=1; a=rsa-sha256; c=simple/simple; d=example.net; s=arcsel; h=from; bh={INVALID_SHA256}; b=AAAA\r\n\
@@ -247,6 +257,50 @@ mod tests {
             result.status,
             ArcVerificationStatus::Pass,
             "最新 AMS が valid なら古い AMS の転送損傷で連鎖を fail にしない: {}",
+            result.detail
+        );
+    }
+
+    #[test]
+    fn ams_version_tag_is_ignored() {
+        // RFC 8617 §4.1.2: AMS に v= は定義されておらず、存在しても
+        // 無視しなければならない (値の検査もしない)。v=2 を含む AMS が
+        // 署名どおり検証できることを pin する。署名値はテスト専用鍵で
+        // 独立実装の署名器 (Python + openssl) により生成した。
+        let raw = format!(
+            "ARC-Authentication-Results: i=1; mx.example.net; none\r\n\
+             ARC-Message-Signature: i=1; v=2; a=rsa-sha256; c=simple/simple; d=example.net; s=arcsel; h=from; bh={EMPTY_BODY_SIMPLE_SHA256}; b=j7Qr51LrQHgk8xpdWRpwCES39GXh5MROUs33pZsIuWIZxzg7UOrmTgZZ4P/8Pki5tuBP/tbNFKnkGm2p4jqgedx/R+H+0a7uWpfPDASBVgSscssBm0+WUT1OE/K+gEXnFzVOlwfVMjSJ6qsWj5BBqhbUQqwvP4BPsCBpzrfVXZY=\r\n\
+             ARC-Seal: i=1; a=rsa-sha256; cv=none; d=example.net; s=arcsel; b=AAAA\r\n\
+             From: Alice <alice@example.net>\r\n\
+             \r\n"
+        );
+        let result = verify_message(&StaticResolver(ARC_RSA_RECORD), raw.as_bytes());
+        assert_eq!(
+            result.status,
+            ArcVerificationStatus::Pass,
+            "AMS の v= は無視され検証が通るべき: {}",
+            result.detail
+        );
+    }
+
+    #[test]
+    fn signed_instance_number_is_rejected() {
+        // i=+1 のような符号付き値は instance 番号として受理しない
+        // (Rust の parse が '+' を通してしまう型の欠陥の回帰防止)。
+        // AMS 自体は有効な署名にして、'+' を受理すると Pass してしまう
+        // ことを判別できる形にする。
+        let raw = format!(
+            "ARC-Authentication-Results: i=+1; mx.example.net; none\r\n\
+             ARC-Message-Signature: i=1; a=rsa-sha256; c=simple/simple; d=example.net; s=arcsel; h=from; bh={EMPTY_BODY_SIMPLE_SHA256}; b=MnmFIYBngTpYCxHI18HrHH9PnkxQYPsM7hxd4x59XcCWF6f661OVx44dl9addqUwgS6jU3DmJY2OoQCD4P+bVbT6KYwZfZhZJp/CCPJfofP0ISZmncGjYaomSWoI1k6Q9aO6tjf41hvefRQzUDAA2fxkGxQUFmU9We1ITSGp2r8=\r\n\
+             ARC-Seal: i=1; a=rsa-sha256; cv=none; d=example.net; s=arcsel; b=AAAA\r\n\
+             From: Alice <alice@example.net>\r\n\
+             \r\n"
+        );
+        let result = verify_message(&StaticResolver(ARC_RSA_RECORD), raw.as_bytes());
+        assert_eq!(result.status, ArcVerificationStatus::Fail);
+        assert!(
+            result.detail.contains("i="),
+            "i= の不正が理由であるべき: {}",
             result.detail
         );
     }

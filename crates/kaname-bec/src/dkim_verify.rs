@@ -269,14 +269,25 @@ fn header_value(raw: &[u8]) -> String {
 }
 
 /// `k=v; k=v; ...` 形式のタグリストをパースする (名前は小文字化)。
-fn parse_tag_list(value: &str) -> Vec<(String, String)> {
-    value
-        .split(';')
-        .filter_map(|part| {
-            let (k, v) = part.split_once('=')?;
-            Some((k.trim().to_ascii_lowercase(), v.trim().to_string()))
-        })
-        .collect()
+///
+/// RFC 6376 §3.2: 同じ名前のタグが複数回現れた場合、その tag-list 全体が
+/// 無効になる。黙って最初の出現だけを採用すると他の検証器が PERMFAIL に
+/// する署名・鍵レコードを通してしまうため、重複があれば `None` を返す
+/// (DMARC が RFC 7489 の読みで first-wins を選んだのとは異なり、DKIM の
+/// RFC は重複を無効と明記している)。
+fn parse_tag_list(value: &str) -> Option<Vec<(String, String)>> {
+    let mut tags: Vec<(String, String)> = Vec::new();
+    for part in value.split(';') {
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        let name = k.trim().to_ascii_lowercase();
+        if tags.iter().any(|(existing, _)| *existing == name) {
+            return None;
+        }
+        tags.push((name, v.trim().to_string()));
+    }
+    Some(tags)
 }
 
 fn tag<'a>(tags: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -322,6 +333,10 @@ fn parse_canon(value: Option<&str>) -> Result<(Canon, Canon), String> {
         Some("relaxed") => Canon::Relaxed,
         _ => return Err(format!("c= の本文正規化方式が不明です: {raw}")),
     };
+    if parts.next().is_some() {
+        // RFC 6376 §3.5 の sig-c-tag ABNF は "/" を最大1つしか許さない。
+        return Err(format!("c= の形式が不正です: {raw}"));
+    }
     Ok((header, body))
 }
 
@@ -358,8 +373,17 @@ enum SigParse {
 }
 
 fn parse_signature(value: &str, arc_instance_tag: bool) -> SigParse {
-    let tags = parse_tag_list(value);
-    if let Some(v) = tag(&tags, "v") {
+    let Some(tags) = parse_tag_list(value) else {
+        return SigParse::Fail("タグが重複しています (RFC 6376 §3.2)".to_string());
+    };
+    // v= は DKIM-Signature では必須タグ (RFC 6376 §3.5)。欠落した署名は
+    // §6.1.1 により PERMFAIL (必須タグ欠落) として扱わなければならない。
+    // ただし ARC-Message-Signature では v= 自体が定義されておらず、
+    // 存在しても無視しなければならない (RFC 8617 §4.1.2)。
+    if !arc_instance_tag {
+        let Some(v) = tag(&tags, "v") else {
+            return SigParse::Fail("v= タグがありません".to_string());
+        };
         if v != "1" {
             return SigParse::Fail(format!("v= が 1 ではありません: {v}"));
         }
@@ -424,10 +448,17 @@ fn parse_signature(value: &str, arc_instance_tag: bool) -> SigParse {
     let parse_u64 = |name: &str| -> Result<Option<u64>, String> {
         match tag(&tags, name) {
             None => Ok(None),
-            Some(v) => v
-                .parse::<u64>()
-                .map(Some)
-                .map_err(|_| format!("{name}= の値が数値ではありません: {v}")),
+            Some(v) => {
+                // RFC 6376 §3.5 の ABNF は DIGIT のみ (符号不可)。Rust の
+                // parse は先行 '+' を黙って受理してしまうため、数字だけの
+                // 値か先に確認する (DMARC の pct と同じ型の欠陥)。
+                if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(format!("{name}= の値が数値ではありません: {v}"));
+                }
+                v.parse::<u64>()
+                    .map(Some)
+                    .map_err(|_| format!("{name}= の値が数値ではありません: {v}"))
+            }
         }
     };
     let body_length = match parse_u64("l") {
@@ -523,6 +554,17 @@ fn canonicalize_body(body: &[u8], mode: Canon) -> Vec<u8> {
         .collect();
     while matches!(lines.last(), Some(l) if l.is_empty()) {
         lines.pop();
+    }
+    if lines.is_empty() {
+        // RFC 6376 §3.4.3: simple では完全に空の本文は単一の CRLF に
+        // 正規化される (正規化後の長さは 2 オクテットで、SHA-256 は
+        // frcCV1k9... になる)。relaxed では空文字列 (§3.4.4)。
+        // 両方式とも空文字列にすると、simple で署名された空本文メールの
+        // bh= が常に不一致になり正当な署名を Fail にしてしまう。
+        return match mode {
+            Canon::Simple => b"\r\n".to_vec(),
+            Canon::Relaxed => Vec::new(),
+        };
     }
     let mut out = Vec::new();
     for (i, line) in lines.iter().enumerate() {
@@ -676,9 +718,14 @@ enum KeyRecordOutcome {
 }
 
 fn parse_key_record(record: &str, sig: &ParsedSignature) -> KeyRecordOutcome {
-    let tags = parse_tag_list(record);
+    let Some(tags) = parse_tag_list(record) else {
+        return KeyRecordOutcome::Unusable;
+    };
     if let Some(v) = tag(&tags, "v") {
-        if !v.starts_with("DKIM1") {
+        // RFC 6376 §3.6.1 の key-v-tag ABNF は "DKIM1" のリテラル完全一致。
+        // prefix 一致では "DKIM10" のような別バージョンのレコードまで
+        // 受理してしまう (DMARC の v= 完全一致と同じ型)。
+        if v != "DKIM1" {
             return KeyRecordOutcome::Unusable;
         }
     }
@@ -1585,6 +1632,8 @@ mod tests {
 
     const EXAMPLE_RSA_RECORD: &str = "v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDwIRP/UC3SBsEmGqZ9ZJW3/DkMoGeLnQg1fWn7/zYtIxN2SnFCjxOCKG9v3b4jYfcTNh5ijSsq631uBItLa7od+v/RtdC2UzJ1lWT947qR+Rcac2gbto/NMqJ0fzfVjH4OuKhitdY9tf6mcwGjaNBcWToIMmPSPDdQPNUYckcQ2QIDAQAB";
 
+    const EXAMPLE_RSA_KEY_B64: &str = "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDwIRP/UC3SBsEmGqZ9ZJW3/DkMoGeLnQg1fWn7/zYtIxN2SnFCjxOCKG9v3b4jYfcTNh5ijSsq631uBItLa7od+v/RtdC2UzJ1lWT947qR+Rcac2gbto/NMqJ0fzfVjH4OuKhitdY9tf6mcwGjaNBcWToIMmPSPDdQPNUYckcQ2QIDAQAB";
+
     const RSA_SIMPLE_MESSAGE: &str = "DKIM-Signature: v=1; a=rsa-sha256; c=simple/simple; d=example.net; s=sel1; h=From:To:Subject:Date; bh=CM5DA7mjgVjBMs6vw8QrWX8tBNT9KxMWglc+fnb8K1I=; b=4xuq0HjEEeXDLA6iDCATxEh0pCgafS2ZHVPLiIbp5EponZwdJnCFfc63z\r\n VG1DqlJBdlkqmmNOQ6Lw1YCRyxAFJnwoI9PBTtcsB+6AtOfTvpcUlDlk/\r\n J+fUEWWzYjZ+2gHCUENCE51+FQhqzoQ3XeNTyerj9kiEdGAsoMSnovbL0\r\n =\r\nFrom: Alice <alice@example.net>\r\nTo: Bob <bob@example.org>\r\nSubject: Simple test\r\nDate: Mon, 10 Nov 2026 10:00:00 +0900\r\nMessage-ID: <simple1@example.net>\r\n\r\nHello, world.\r\n\r\nSecond line here.\r\n";
 
     const RSA_RELAXED_MESSAGE: &str = "DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.net; s=sel1; h=From:To:Subject:Date; bh=tKXrVtHUICRhb1trMfbIavk1m6+kJVTAeYriy4m/XiM=; b=h+YJghxy4iIH9kfaVt64pNdLwKF44LeTC0hV2wh8gsJnv0C45j0UQEOzC\r\n LUppAxSmX3+Y+sMVd0ThILlh4EYjGGAno8M96A5VdSwRoH2lqtxXB9r9M\r\n OrbFRCrCHphmyvnc9Vy+kuLy1lA0T+Fca5YFycgq8JoAQACxuYVfCORR8\r\n =\r\nFrom: Alice <alice@example.net>\r\nTo: Bob <bob@example.org>\r\nSubject: A folded\r\n\tsubject   with  spaces\r\nDate: Mon, 10 Nov 2026 10:00:00 +0900\r\nMessage-ID: <relaxed1@example.net>\r\n\r\nLine with trailing spaces   \r\nTab\there\r\n\r\n\r\n";
@@ -1685,11 +1734,138 @@ mod tests {
         assert!(verify_message(&resolver, msg.as_bytes()).is_empty());
     }
 
+    // --- 文法の厳密化 (RFC 6376 §3.2 / §3.5 / §6.1.1) の回帰テスト ---
+
+    #[test]
+    fn duplicate_tag_in_signature_fails() {
+        // RFC 6376 §3.2: タグの重複は tag-list 全体を無効にする。
+        // 黙って最初の出現を採用してはならない。
+        let msg = RSA_SIMPLE_MESSAGE.replace(
+            "d=example.net; s=sel1;",
+            "d=example.net; d=example.net; s=sel1;",
+        );
+        let resolver = MockResolver::with_record("sel1._domainkey.example.net", EXAMPLE_RSA_RECORD);
+        let results = verify_message(&resolver, msg.as_bytes());
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].status, DkimVerificationStatus::Fail);
+        assert!(
+            results[0].detail.contains("重複"),
+            "重複が理由であるべき: {}",
+            results[0].detail
+        );
+    }
+
+    #[test]
+    fn duplicate_tag_in_key_record_is_unusable() {
+        // 鍵レコード側も同じ tag-list 形式であり、重複があれば使えない。
+        // 最初の p= は有効な鍵そのものにして、重複を理由に使えなくなる
+        // こと (first-wins なら Pass してしまう) を判別できる形にする。
+        let record = format!("v=DKIM1; k=rsa; p={}; p=BBBB", EXAMPLE_RSA_KEY_B64);
+        let resolver = MockResolver::with_record("sel1._domainkey.example.net", &record);
+        let results = verify_message(&resolver, RSA_SIMPLE_MESSAGE.as_bytes());
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0].status,
+            DkimVerificationStatus::Neutral,
+            "重複タグのある鍵レコードは使えず中立になるべき: {:?}",
+            results[0].detail
+        );
+    }
+
+    #[test]
+    fn missing_version_tag_fails() {
+        // v= は必須タグ (RFC 6376 §3.5)。欠落は PERMFAIL 相当 (§6.1.1)。
+        let msg = RSA_SIMPLE_MESSAGE.replace("v=1; ", "");
+        let resolver = MockResolver::with_record("sel1._domainkey.example.net", EXAMPLE_RSA_RECORD);
+        let results = verify_message(&resolver, msg.as_bytes());
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].status, DkimVerificationStatus::Fail);
+        assert!(
+            results[0].detail.contains("v="),
+            "v= 欠落が理由であるべき: {}",
+            results[0].detail
+        );
+    }
+
+    #[test]
+    fn signed_numeric_tag_value_fails() {
+        // l=/t=/x= の ABNF は DIGIT のみ。Rust の parse が受理する
+        // 先行 '+' を黙って通してはならない (DMARC の pct と同じ型)。
+        let msg = RSA_LENGTH_MESSAGE.replace("l=21", "l=+21");
+        let resolver = MockResolver::with_record("sel1._domainkey.example.net", EXAMPLE_RSA_RECORD);
+        let results = verify_message(&resolver, msg.as_bytes());
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].status, DkimVerificationStatus::Fail);
+        assert!(
+            results[0].detail.contains("l="),
+            "l= の形式不正が理由であるべき: {}",
+            results[0].detail
+        );
+    }
+
+    #[test]
+    fn key_record_with_future_version_is_unusable() {
+        // key-v-tag は "DKIM1" の完全一致。prefix 一致で "DKIM10" を
+        // 受理してはならない。
+        let resolver = MockResolver::with_record(
+            "sel1._domainkey.example.net",
+            "v=DKIM10; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDwIRP/UC3SBsEmGqZ9ZJW3/DkMoGeLnQg1fWn7/zYtIxN2SnFCjxOCKG9v3b4jYfcTNh5ijSsq631uBItLa7od+v/RtdC2UzJ1lWT947qR+Rcac2gbto/NMqJ0fzfVjH4OuKhitdY9tf6mcwGjaNBcWToIMmPSPDdQPNUYckcQ2QIDAQAB",
+        );
+        let results = verify_message(&resolver, RSA_SIMPLE_MESSAGE.as_bytes());
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0].status,
+            DkimVerificationStatus::Neutral,
+            "v=DKIM10 の鍵レコードは使えず中立になるべき: {:?}",
+            results[0].detail
+        );
+    }
+
+    #[test]
+    fn canon_with_extra_component_fails() {
+        // sig-c-tag ABNF は "/" を最大1つしか許さない。
+        let msg = RSA_SIMPLE_MESSAGE.replace("c=simple/simple", "c=simple/simple/extra");
+        let resolver = MockResolver::with_record("sel1._domainkey.example.net", EXAMPLE_RSA_RECORD);
+        let results = verify_message(&resolver, msg.as_bytes());
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].status, DkimVerificationStatus::Fail);
+        assert!(
+            results[0].detail.contains("c="),
+            "c= の形式不正が理由であるべき: {}",
+            results[0].detail
+        );
+    }
+
+    #[test]
+    fn empty_body_simple_signature_passes() {
+        // 空本文 + simple/simple で署名されたメッセージは、bh= が
+        // 単一 CRLF のハッシュ (RFC 6376 §3.4.3) で検証できるべき。
+        // 鍵と署名値は独立実装の署名器 (Python + openssl) で生成した
+        // テスト専用鍵ペアによる (arc_verify のフィクスチャと同一鍵)。
+        let msg = "DKIM-Signature: v=1; a=rsa-sha256; c=simple/simple; d=example.net; s=arcsel; h=From; bh=frcCV1k9oG9oKj3dpUqdJg1PxRT2RSN/XKdLCPjaYaY=; b=PUESWllOPglNU7hAMreNca1QHJuA39Pkcp8ayDmc2gquxuVusCCHGPrF7igwNciP85Syj49//jT/r6SKDxZs0lbGulSW3VjWns5J1bbnR861PuZH8jIpjbFvIh0P4QVdbLgP+noWehAAT+thULjPlDgZTz0JGBUQvgMhmIvcJKI=\r\nFrom: Alice <alice@example.net>\r\n\r\n";
+        let resolver = MockResolver::with_record(
+            "arcsel._domainkey.example.net",
+            "v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC9469T+SbwhAgJdAbsdutVJawBf8DcgoV5h2jIqnU9Pu9YeWIJpXWbAS8Np+YXknATabgcqXELWrbwQI+d2NkocNxYLe4mmuaCWyS3C06SI8UkRSGSCLjYkcNSGrcnszERQds4VNX4nrHdfx8yr0JhlbB1UtLIEszTPa0NLseosQIDAQAB",
+        );
+        let results = verify_message(&resolver, msg.as_bytes());
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0].status,
+            DkimVerificationStatus::Pass,
+            "空本文の simple 署名が Pass すべき: {:?}",
+            results[0].detail
+        );
+    }
+
     // --- 正規化の単体テスト ---
 
     #[test]
     fn body_simple_canonicalization() {
-        assert_eq!(canonicalize_body(b"", Canon::Simple), b"");
+        // RFC 6376 §3.4.3: simple では完全に空の本文は単一の CRLF に
+        // 正規化される (空文字列ではない)。
+        assert_eq!(canonicalize_body(b"", Canon::Simple), b"\r\n");
+        assert_eq!(canonicalize_body(b"\r\n", Canon::Simple), b"\r\n");
+        assert_eq!(canonicalize_body(b"\r\n\r\n", Canon::Simple), b"\r\n");
         assert_eq!(canonicalize_body(b"abc", Canon::Simple), b"abc\r\n");
         assert_eq!(canonicalize_body(b"abc\r\n", Canon::Simple), b"abc\r\n");
         assert_eq!(
