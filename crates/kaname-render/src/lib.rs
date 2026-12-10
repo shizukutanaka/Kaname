@@ -5663,6 +5663,22 @@ struct MimeFields {
     list_unsubscribe: Option<String>,
 }
 
+/// `part.contents()` の安全版。
+///
+/// mail-parser 0.9.4 は、本文が空の `message/rfc822` パートについて
+/// パートを1つも持たない入れ子 `Message` を生成する。その
+/// `contents()` は `raw_message()` 経由で無条件に `parts[0]` を引く
+/// ため、空の入れ子パートを含むメールでパニックする (実測)。
+/// 入れ子が空なら内容も空として扱う。
+fn part_contents<'a>(part: &'a mail_parser::MessagePart<'a>) -> &'a [u8] {
+    if let mail_parser::PartType::Message(sub) = &part.body {
+        if sub.parts.is_empty() {
+            return b"";
+        }
+    }
+    part.contents()
+}
+
 /// parse() フェーズ1: mail-parser による構造抽出 (宛先・本文・添付ヘッダ・認証結果)。
 /// フェーズ2 (バイト列検出器群) とは独立しており、単体でテストできる。
 fn extract_mime_fields(raw: &[u8]) -> Result<MimeFields, RenderError> {
@@ -5717,7 +5733,7 @@ fn extract_mime_fields(raw: &[u8]) -> Result<MimeFields, RenderError> {
                 }
             })
             .unwrap_or_else(|| "application/octet-stream".to_string());
-        let size_bytes = part.contents().len() as u64;
+        let size_bytes = part_contents(part).len() as u64;
         let content_id = part.content_id().map(|s| s.to_string());
         attachments.push(AttachmentHeader {
             filename,
@@ -132698,7 +132714,7 @@ fn extract_parts_by_media_type(raw: &[u8], ctype: &str, subtype: &str) -> Vec<Ve
             })
             .unwrap_or(false);
         if matched {
-            out.push(part.contents().to_vec());
+            out.push(part_contents(part).to_vec());
         }
         if let mail_parser::PartType::Message(sub) = &part.body {
             for p in &sub.parts {
@@ -132739,7 +132755,7 @@ pub fn scan_attachments(raw: &[u8]) -> Vec<AttachmentScan> {
         out.push(scan_attachment_bytes(
             &filename,
             &declared_mime,
-            part.contents(),
+            part_contents(part),
         ));
     }
     out

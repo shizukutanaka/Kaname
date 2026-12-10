@@ -153,7 +153,14 @@ impl PivotDetector {
                 MAX_BODY_LEN,
                 MAX_BODY_LEN
             );
-            &body[..MAX_BODY_LEN]
+            // MAX_BODY_LEN がマルチバイト UTF-8 文字の途中を指すと
+            // &str スライスがパニックする。直近の文字境界まで後退させる
+            // (kaname-privacy / kaname-render html_smuggling と同じ流儀)。
+            let safe = (0..=MAX_BODY_LEN)
+                .rev()
+                .find(|&i| body.is_char_boundary(i))
+                .unwrap_or(0);
+            &body[..safe]
         } else {
             body
         };
