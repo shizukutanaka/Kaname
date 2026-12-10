@@ -594,10 +594,12 @@ fn is_numeric_ip_host(domain: &str) -> bool {
         if l.bytes().all(|b| b.is_ascii_digit()) {
             return true;
         }
-        // `0x` + hex ラベル
-        l.len() > 2
-            && l[..2].eq_ignore_ascii_case("0x")
-            && l[2..].bytes().all(|b| b.is_ascii_hexdigit())
+        // `0x` + hex ラベル (バイト列で判定する: 非 ASCII ラベルを
+        // &str スライスすると文字境界でパニックするため)
+        let lb = l.as_bytes();
+        lb.len() > 2
+            && lb[..2].eq_ignore_ascii_case(b"0x")
+            && lb[2..].iter().all(|b| b.is_ascii_hexdigit())
     })
 }
 
