@@ -31,7 +31,7 @@
 #![deny(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -86,6 +86,30 @@ pub struct LlmMessage {
 // ============================================================================
 // サブプロセスハンドル
 // ============================================================================
+
+/// 応答1行の最大バイト数。往路 (dual_llm.rs `MAX_UNTRUSTED_CONTENT_BYTES`)
+/// と同じ 4MB。改行を送らない (または巨大な1行を送る) サブプロセス応答で
+/// メモリが無制限に増えるのを防ぐ (LLM IPC バッファ OOM 防止)。
+/// 上限を超えた行は切り詰めて JSON パースに進まず Protocol エラーとする —
+/// 切り詰めた JSON は壊れており、エラー化が正しい契約。
+const MAX_RESPONSE_LINE_BYTES: usize = 4 * 1024 * 1024; // 4 MB
+
+/// stdout から応答1行を上限付きで読み取る。
+/// `BufRead::read_line` と同じ契約 (末尾改行を含む、EOF で部分行を返す)
+/// だが、MAX_RESPONSE_LINE_BYTES を超える読み取りは Protocol エラー。
+fn read_response_line<R: BufRead>(reader: &mut R) -> Result<String, SubprocessError> {
+    let mut buf = Vec::new();
+    let n = reader
+        .take((MAX_RESPONSE_LINE_BYTES + 1) as u64)
+        .read_until(b'\n', &mut buf)
+        .map_err(|e| SubprocessError::Protocol(e.to_string()))?;
+    if n > MAX_RESPONSE_LINE_BYTES {
+        return Err(SubprocessError::Protocol(format!(
+            "応答行が上限 {MAX_RESPONSE_LINE_BYTES} バイトを超過"
+        )));
+    }
+    String::from_utf8(buf).map_err(|e| SubprocessError::Protocol(e.to_string()))
+}
 
 /// LLM サブプロセスへのハンドル。
 /// Drop 時にプロセスを終了させる。
@@ -342,11 +366,7 @@ impl LlmSubprocess {
                 let mut stdout = stdout
                     .lock()
                     .map_err(|_| SubprocessError::Protocol("stdout ロック失敗".into()))?;
-                let mut line = String::new();
-                stdout
-                    .read_line(&mut line)
-                    .map_err(|e| SubprocessError::Protocol(e.to_string()))?;
-                Ok(line)
+                read_response_line(&mut *stdout)
             })();
             // 受信側が既にタイムアウトで rx を drop している場合、send は Err に
             // なるが無視してよい (結果は不要)。
@@ -629,6 +649,70 @@ mod tests {
             elapsed < Duration::from_secs(5),
             "タイムアウトは即座に発火すべき (実測 {elapsed:?}) — 永久ブロックバグの回帰防止"
         );
+    }
+
+    // ── read_response_line: 応答行の読み取り上限 ──────────────────────
+    //
+    // 往路 (dual_llm.rs MAX_UNTRUSTED_CONTENT_BYTES = 4MB) は上限化
+    // されているが、復路の応答読み取りが無制限だった欠陥の回帰防止。
+    // 改行を送らない/巨大な1行を送る応答でメモリが無制限に増えた。
+
+    /// 上限を超える1行 (改行なし) は Protocol エラーになる。
+    /// 黙って切り詰めて JSON パースに進まないこと (切り詰めた JSON は壊れる)。
+    #[test]
+    fn read_response_line_上限超過の行はprotocolエラー() {
+        let data = vec![b'x'; MAX_RESPONSE_LINE_BYTES + 1];
+        let mut cursor = std::io::Cursor::new(data);
+        let result = read_response_line(&mut cursor);
+        assert!(
+            matches!(result, Err(SubprocessError::Protocol(_))),
+            "上限を超える行は Err(Protocol) になるべき: {result:?}"
+        );
+    }
+
+    /// 上限超過後に改行が来ても Protocol エラー (切り詰め応答を受理しない)。
+    #[test]
+    fn read_response_line_上限超過後の改行でもprotocolエラー() {
+        let mut data = vec![b'x'; MAX_RESPONSE_LINE_BYTES + 1];
+        data.push(b'\n');
+        let mut cursor = std::io::Cursor::new(data);
+        let result = read_response_line(&mut cursor);
+        assert!(
+            matches!(result, Err(SubprocessError::Protocol(_))),
+            "上限超過後に改行が来ても Err(Protocol) になるべき: {result:?}"
+        );
+    }
+
+    /// 通常の短い応答行 (改行あり) は従来どおり読める。
+    #[test]
+    fn read_response_line_短い行は従来どおり読める() {
+        let line = r#"{"request_id":"t","text":"ok","tokens_in":0,"tokens_out":0,"latency_ms":0,"error":null}"#;
+        let data = format!("{line}\n");
+        let mut cursor = std::io::Cursor::new(data.clone());
+        let got = read_response_line(&mut cursor).unwrap();
+        assert_eq!(got, data); // 末尾改行を含む read_line と同じ契約
+    }
+
+    /// 改行なしで EOF に達した部分行は従来どおり Ok で返る (上限内)。
+    #[test]
+    fn read_response_line_eofで終わる部分行はok() {
+        let data = b"partial line without newline".to_vec();
+        let mut cursor = std::io::Cursor::new(data.clone());
+        let got = read_response_line(&mut cursor).unwrap();
+        assert_eq!(got.as_bytes(), data.as_slice());
+    }
+
+    /// 上限ちょうど (末尾改行込み) の行は読める。
+    #[test]
+    fn read_response_line_上限ちょうどの行はok() {
+        let data = vec![b'x'; MAX_RESPONSE_LINE_BYTES - 1]
+            .into_iter()
+            .chain(std::iter::once(b'\n'))
+            .collect::<Vec<_>>();
+        let mut cursor = std::io::Cursor::new(data.clone());
+        let got = read_response_line(&mut cursor).unwrap();
+        assert_eq!(got.len(), MAX_RESPONSE_LINE_BYTES);
+        assert!(got.ends_with('\n'));
     }
 
     #[test]
