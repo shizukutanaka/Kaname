@@ -804,14 +804,23 @@ impl JmapClient {
             }
         }
 
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| JmapError::Http(e.to_string()))?;
-        if bytes.len() > MAX_BLOB_BYTES {
-            return Err(JmapError::Http("添付が上限を超えました".into()));
+        // chunked 応答や Content-Length が無い/虚偽の応答では `resp.bytes()`
+        // が上限なしに全量をメモリへ読み込むため、チャンク受信のたびに
+        // 累計を検査して超過時点で即座に打ち切る (上限の約束は読み込み
+        // 時点にも及ぶ)。上限ちょうどは許容する。
+        let mut body = Vec::new();
+        if let Some(len) = resp.content_length() {
+            body.reserve(len as usize);
         }
-        Ok(bytes.to_vec())
+        let mut resp = resp;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| JmapError::Http(e.to_string()))?
+        {
+            push_chunk_within_limit(&mut body, &chunk, MAX_BLOB_BYTES)?;
+        }
+        Ok(body)
     }
 
     async fn upload_blob(&self, data: &[u8]) -> Result<String, JmapError> {
@@ -1565,6 +1574,28 @@ fn contains_smtp_terminator(body: &str) -> bool {
         return true;
     }
     false
+}
+
+/// `buf` へ `chunk` を上限 `max` バイト以内で追加する。
+///
+/// 累計が `max` を超える場合は追加せずにエラーを返す (上限ちょうどは許容)。
+/// 累計加算は `checked_add` でオーバーフローを捕捉する。
+fn push_chunk_within_limit(buf: &mut Vec<u8>, chunk: &[u8], max: usize) -> Result<(), JmapError> {
+    checked_blob_len(buf.len(), chunk.len(), max)?;
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
+/// 受信累計 `total` に `chunk_len` を足した値が `max` 以内か検査し、
+/// 新しい累計を返す。超過および加算オーバーフローはエラー。
+fn checked_blob_len(total: usize, chunk_len: usize, max: usize) -> Result<usize, JmapError> {
+    let new_len = total
+        .checked_add(chunk_len)
+        .ok_or_else(|| JmapError::Http("添付が上限を超えました".into()))?;
+    if new_len > max {
+        return Err(JmapError::Http("添付が上限を超えました".into()));
+    }
+    Ok(new_len)
 }
 
 // ============================================================================
@@ -2714,5 +2745,47 @@ mod tests {
                 "未消費の fetch フラグ {flag} が再要求されている"
             );
         }
+    }
+
+    #[test]
+    fn push_chunk_within_limit_は上限未満を許容する() {
+        let mut buf = Vec::new();
+        assert!(push_chunk_within_limit(&mut buf, b"abc", 10).is_ok());
+        assert!(push_chunk_within_limit(&mut buf, b"def", 10).is_ok());
+        assert_eq!(buf, b"abcdef");
+    }
+
+    #[test]
+    fn push_chunk_within_limit_は上限ちょうどを許容する() {
+        let mut buf = Vec::new();
+        assert!(push_chunk_within_limit(&mut buf, b"abcde", 5).is_ok());
+        assert!(push_chunk_within_limit(&mut buf, b"", 5).is_ok());
+        assert_eq!(buf.len(), 5);
+    }
+
+    #[test]
+    fn push_chunk_within_limit_は単一チャンクの超過を拒否する() {
+        let mut buf = Vec::new();
+        assert!(push_chunk_within_limit(&mut buf, b"abcdef", 5).is_err());
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn push_chunk_within_limit_は複数チャンクの累計超過を拒否する() {
+        // 各チャンクは上限内でも累計が超えた時点で打ち切る — 受信後検査
+        // だけでは検出できず `resp.bytes()` 全読みが必要だった欠陥への回帰。
+        let mut buf = Vec::new();
+        assert!(push_chunk_within_limit(&mut buf, b"aaa", 5).is_ok());
+        let err = push_chunk_within_limit(&mut buf, b"bbb", 5).expect_err("累計超過");
+        assert!(err.to_string().contains("上限を超え"));
+        // 拒否したチャンクはバッファへ反映されない
+        assert_eq!(buf.len(), 3);
+    }
+
+    #[test]
+    fn checked_blob_len_は加算オーバーフローを拒否する() {
+        assert!(checked_blob_len(usize::MAX, 1, usize::MAX).is_err());
+        assert_eq!(checked_blob_len(4, 1, 5).expect("ok"), 5);
+        assert!(checked_blob_len(5, 1, 5).is_err());
     }
 }
