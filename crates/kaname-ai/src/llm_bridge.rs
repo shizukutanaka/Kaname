@@ -689,6 +689,30 @@ pub fn check_model(config: &ModelConfig) -> ModelStatus {
     }
 }
 
+/// ダウンロードサイズの上限 (4 GiB)。
+///
+/// 想定モデルは ~2.4 GB。サーバー/プロキシ障害や改ざんで無制限に
+/// バイトが送られてきても `.part` ファイルがディスクを埋め尽くさないよう、
+/// 受信累計がこの上限を超えた時点でダウンロードを打ち切る
+/// (SHA-256 検証は全受信後なので歯止めにならない)。
+const MAX_MODEL_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// 受信累計に `chunk_len` を加算し、上限超過・オーバーフローを検査する。
+///
+/// 上限ちょうどまでは許容し、超えたら `Err(LlmError::Download)` を返す
+/// (切り詰めはしない — 部分モデルは検証に通らないので残す意味がない)。
+fn checked_add_downloaded(downloaded: u64, chunk_len: u64) -> Result<u64, LlmError> {
+    let total = downloaded
+        .checked_add(chunk_len)
+        .ok_or_else(|| LlmError::Download("受信サイズの加算がオーバーフロー".to_string()))?;
+    if total > MAX_MODEL_DOWNLOAD_BYTES {
+        return Err(LlmError::Download(format!(
+            "ダウンロードサイズが上限 {MAX_MODEL_DOWNLOAD_BYTES} bytes を超過 (受信: {total} bytes)"
+        )));
+    }
+    Ok(total)
+}
+
 /// モデルファイルを HTTPS でストリーミングダウンロードし、SHA-256 を
 /// 検証して配置する (D2 Phase 2)。
 ///
@@ -736,6 +760,11 @@ pub async fn download_model(
         .and_then(|r| r.error_for_status())
         .map_err(|e| LlmError::Download(format!("ダウンロード開始に失敗: {e}")))?;
     let total = resp.content_length().unwrap_or(0);
+    if total > MAX_MODEL_DOWNLOAD_BYTES {
+        return Err(LlmError::Download(format!(
+            "ダウンロードサイズ {total} bytes が上限 {MAX_MODEL_DOWNLOAD_BYTES} bytes を超過"
+        )));
+    }
 
     let mut file = tokio::fs::File::create(&tmp_path)
         .await
@@ -746,11 +775,11 @@ pub async fn download_model(
     let result: Result<(), LlmError> = async {
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| LlmError::Download(format!("受信失敗: {e}")))?;
+            downloaded = checked_add_downloaded(downloaded, chunk.len() as u64)?;
             hasher.update(&chunk);
             file.write_all(&chunk)
                 .await
                 .map_err(|e| LlmError::Download(format!("書き込み失敗: {e}")))?;
-            downloaded += chunk.len() as u64;
             progress(downloaded, total);
         }
         file.flush()
@@ -1069,6 +1098,40 @@ mod tests {
         let ok = download_model(&cfg, &"a".repeat(64), |_, _| {}).await;
         assert!(ok.is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── ダウンロードサイズ上限 ─────────────────────────────────────────────
+
+    #[test]
+    fn checked_add_downloaded_below_limit() {
+        // 上限未満の加算は Ok で新累計を返す
+        let v = checked_add_downloaded(1_000, 2_000).unwrap();
+        assert_eq!(v, 3_000);
+    }
+
+    #[test]
+    fn checked_add_downloaded_exactly_at_limit() {
+        // 上限ちょうどまでは許容 (超過のみエラー)
+        let v = checked_add_downloaded(MAX_MODEL_DOWNLOAD_BYTES - 10, 10).unwrap();
+        assert_eq!(v, MAX_MODEL_DOWNLOAD_BYTES);
+        let v = checked_add_downloaded(0, MAX_MODEL_DOWNLOAD_BYTES).unwrap();
+        assert_eq!(v, MAX_MODEL_DOWNLOAD_BYTES);
+    }
+
+    #[test]
+    fn checked_add_downloaded_over_limit_errors() {
+        // 累計が上限を 1 byte でも超えたらエラー
+        let err = checked_add_downloaded(MAX_MODEL_DOWNLOAD_BYTES, 1).unwrap_err();
+        assert!(matches!(err, LlmError::Download(_)));
+        // 想定モデルサイズ (2.4 GB) は上限内なので正常系は壊れない
+        assert!(checked_add_downloaded(0, 2_400_000_000).is_ok());
+    }
+
+    #[test]
+    fn checked_add_downloaded_overflow_errors() {
+        // u64 加算オーバーフローもエラー (上限チェックへ到達する前に捕捉)
+        let err = checked_add_downloaded(u64::MAX, 1).unwrap_err();
+        assert!(matches!(err, LlmError::Download(_)));
     }
 
     #[tokio::test]
