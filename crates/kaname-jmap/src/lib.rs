@@ -209,9 +209,7 @@ impl JmapClient {
             )));
         }
 
-        let session: Session = resp
-            .json()
-            .await
+        let session: Session = serde_json::from_slice(&read_json_response(resp).await?)
             .map_err(|e| JmapError::Deserialize(e.to_string()))?;
 
         // セッション応答の URL (apiUrl/downloadUrl/uploadUrl) は
@@ -281,9 +279,7 @@ impl JmapClient {
             )));
         }
 
-        let raw: serde_json::Value = resp
-            .json()
-            .await
+        let raw: serde_json::Value = serde_json::from_slice(&read_json_response(resp).await?)
             .map_err(|e| JmapError::Deserialize(e.to_string()))?;
 
         Ok(raw["methodResponses"]
@@ -804,14 +800,23 @@ impl JmapClient {
             }
         }
 
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| JmapError::Http(e.to_string()))?;
-        if bytes.len() > MAX_BLOB_BYTES {
-            return Err(JmapError::Http("添付が上限を超えました".into()));
+        // chunked 応答や Content-Length が無い/虚偽の応答では `resp.bytes()`
+        // が上限なしに全量をメモリへ読み込むため、チャンク受信のたびに
+        // 累計を検査して超過時点で即座に打ち切る (上限の約束は読み込み
+        // 時点にも及ぶ)。上限ちょうどは許容する。
+        let mut body = Vec::new();
+        if let Some(len) = resp.content_length() {
+            body.reserve(len as usize);
         }
-        Ok(bytes.to_vec())
+        let mut resp = resp;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| JmapError::Http(e.to_string()))?
+        {
+            push_chunk_within_limit(&mut body, &chunk, MAX_BLOB_BYTES)?;
+        }
+        Ok(body)
     }
 
     async fn upload_blob(&self, data: &[u8]) -> Result<String, JmapError> {
@@ -836,9 +841,7 @@ impl JmapClient {
             )));
         }
 
-        let json: serde_json::Value = resp
-            .json()
-            .await
+        let json: serde_json::Value = serde_json::from_slice(&read_json_response(resp).await?)
             .map_err(|e| JmapError::Deserialize(e.to_string()))?;
         json["blobId"]
             .as_str()
@@ -1565,6 +1568,89 @@ fn contains_smtp_terminator(body: &str) -> bool {
         return true;
     }
     false
+}
+
+/// `buf` へ `chunk` を上限 `max` バイト以内で追加する。
+///
+/// 累計が `max` を超える場合は追加せずにエラーを返す (上限ちょうどは許容)。
+/// 累計加算は `checked_add` でオーバーフローを捕捉する。
+fn push_chunk_within_limit(buf: &mut Vec<u8>, chunk: &[u8], max: usize) -> Result<(), JmapError> {
+    checked_blob_len(buf.len(), chunk.len(), max)?;
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
+/// 受信累計 `total` に `chunk_len` を足した値が `max` 以内か検査し、
+/// 新しい累計を返す。超過および加算オーバーフローはエラー。
+fn checked_blob_len(total: usize, chunk_len: usize, max: usize) -> Result<usize, JmapError> {
+    let new_len = total
+        .checked_add(chunk_len)
+        .ok_or_else(|| JmapError::Http("添付が上限を超えました".into()))?;
+    if new_len > max {
+        return Err(JmapError::Http("添付が上限を超えました".into()));
+    }
+    Ok(new_len)
+}
+
+/// JMAP JSON 応答 (セッション/メソッド/アップロード結果) の読み込み上限。
+///
+/// `reqwest::Response::json()` は内部で無制限に全量をメモリへ読み込むため、
+/// 悪意ある/侵害されたサーバが巨大応答を返すと DoS になり得る。応答は
+/// 64 MiB までに制限し、それを超えるものは受信途中でも打ち切る。
+const MAX_JSON_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// JSON 応答本体を上限 `MAX_JSON_RESPONSE_BYTES` 以内で読み込む。
+///
+/// Content-Length が上限超なら受信前に拒否し、chunked 応答や虚偽の
+/// Content-Length に対してはチャンク受信のたびに累計を検査して超過
+/// 時点で打ち切る (上限ちょうどは許容)。`download_blob` と同型の作法。
+async fn read_json_response(mut resp: reqwest::Response) -> Result<Vec<u8>, JmapError> {
+    if let Some(len) = resp.content_length() {
+        if len as usize > MAX_JSON_RESPONSE_BYTES {
+            return Err(JmapError::Http(format!(
+                "応答が大きすぎます ({len} バイト > {MAX_JSON_RESPONSE_BYTES} バイト上限)"
+            )));
+        }
+    }
+
+    let mut body = Vec::new();
+    if let Some(len) = resp.content_length() {
+        body.reserve(len as usize);
+    }
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| JmapError::Http(e.to_string()))?
+    {
+        push_json_chunk_within_limit(&mut body, &chunk, MAX_JSON_RESPONSE_BYTES)?;
+    }
+    Ok(body)
+}
+
+/// `buf` へ `chunk` を上限 `max` バイト以内で追加する (JSON 応答用)。
+///
+/// 累計が `max` を超える場合は追加せずにエラーを返す (上限ちょうどは許容)。
+/// 累計加算は `checked_add` でオーバーフローを捕捉する。
+fn push_json_chunk_within_limit(
+    buf: &mut Vec<u8>,
+    chunk: &[u8],
+    max: usize,
+) -> Result<(), JmapError> {
+    checked_json_len(buf.len(), chunk.len(), max)?;
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
+/// 受信累計 `total` に `chunk_len` を足した値が `max` 以内か検査し、
+/// 新しい累計を返す。超過および加算オーバーフローはエラー (JSON 応答用)。
+fn checked_json_len(total: usize, chunk_len: usize, max: usize) -> Result<usize, JmapError> {
+    let new_len = total
+        .checked_add(chunk_len)
+        .ok_or_else(|| JmapError::Http("応答が上限を超えました".into()))?;
+    if new_len > max {
+        return Err(JmapError::Http("応答が上限を超えました".into()));
+    }
+    Ok(new_len)
 }
 
 // ============================================================================
@@ -2714,5 +2800,89 @@ mod tests {
                 "未消費の fetch フラグ {flag} が再要求されている"
             );
         }
+    }
+
+    #[test]
+    fn push_chunk_within_limit_は上限未満を許容する() {
+        let mut buf = Vec::new();
+        assert!(push_chunk_within_limit(&mut buf, b"abc", 10).is_ok());
+        assert!(push_chunk_within_limit(&mut buf, b"def", 10).is_ok());
+        assert_eq!(buf, b"abcdef");
+    }
+
+    #[test]
+    fn push_chunk_within_limit_は上限ちょうどを許容する() {
+        let mut buf = Vec::new();
+        assert!(push_chunk_within_limit(&mut buf, b"abcde", 5).is_ok());
+        assert!(push_chunk_within_limit(&mut buf, b"", 5).is_ok());
+        assert_eq!(buf.len(), 5);
+    }
+
+    #[test]
+    fn push_chunk_within_limit_は単一チャンクの超過を拒否する() {
+        let mut buf = Vec::new();
+        assert!(push_chunk_within_limit(&mut buf, b"abcdef", 5).is_err());
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn push_chunk_within_limit_は複数チャンクの累計超過を拒否する() {
+        // 各チャンクは上限内でも累計が超えた時点で打ち切る — 受信後検査
+        // だけでは検出できず `resp.bytes()` 全読みが必要だった欠陥への回帰。
+        let mut buf = Vec::new();
+        assert!(push_chunk_within_limit(&mut buf, b"aaa", 5).is_ok());
+        let err = push_chunk_within_limit(&mut buf, b"bbb", 5).expect_err("累計超過");
+        assert!(err.to_string().contains("上限を超え"));
+        // 拒否したチャンクはバッファへ反映されない
+        assert_eq!(buf.len(), 3);
+    }
+
+    #[test]
+    fn checked_blob_len_は加算オーバーフローを拒否する() {
+        assert!(checked_blob_len(usize::MAX, 1, usize::MAX).is_err());
+        assert_eq!(checked_blob_len(4, 1, 5).expect("ok"), 5);
+        assert!(checked_blob_len(5, 1, 5).is_err());
+    }
+
+    #[test]
+    fn push_json_chunk_within_limit_は上限未満を許容する() {
+        let mut buf = Vec::new();
+        assert!(push_json_chunk_within_limit(&mut buf, b"abc", 10).is_ok());
+        assert!(push_json_chunk_within_limit(&mut buf, b"def", 10).is_ok());
+        assert_eq!(buf, b"abcdef");
+    }
+
+    #[test]
+    fn push_json_chunk_within_limit_は上限ちょうどを許容する() {
+        let mut buf = Vec::new();
+        assert!(push_json_chunk_within_limit(&mut buf, b"abcde", 5).is_ok());
+        assert!(push_json_chunk_within_limit(&mut buf, b"", 5).is_ok());
+        assert_eq!(buf.len(), 5);
+    }
+
+    #[test]
+    fn push_json_chunk_within_limit_は単一チャンクの超過を拒否する() {
+        let mut buf = Vec::new();
+        assert!(push_json_chunk_within_limit(&mut buf, b"abcdef", 5).is_err());
+        assert!(buf.is_empty(), "拒否されたチャンクは追加しない");
+    }
+
+    #[test]
+    fn push_json_chunk_within_limit_は複数チャンクの累計超過を拒否する() {
+        let mut buf = Vec::new();
+        assert!(push_json_chunk_within_limit(&mut buf, b"aaa", 5).is_ok());
+        let err = push_json_chunk_within_limit(&mut buf, b"bbb", 5).expect_err("累計超過");
+        assert!(
+            matches!(err, JmapError::Http(ref m) if m.contains("応答")),
+            "JSON 応答向けのエラー文言であるべき: {err:?}"
+        );
+        assert_eq!(buf, b"aaa", "超過チャンクは累計へ反映しない");
+    }
+
+    #[test]
+    fn checked_json_len_は加算オーバーフローを拒否する() {
+        assert!(checked_json_len(usize::MAX, 1, usize::MAX).is_err());
+        assert_eq!(checked_json_len(4, 1, 5).expect("ok"), 5);
+        assert!(checked_json_len(5, 1, 5).is_err());
     }
 }
