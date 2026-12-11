@@ -92,7 +92,7 @@ pub struct LlmMessage {
 /// メモリが無制限に増えるのを防ぐ (LLM IPC バッファ OOM 防止)。
 /// 上限を超えた行は切り詰めて JSON パースに進まず Protocol エラーとする —
 /// 切り詰めた JSON は壊れており、エラー化が正しい契約。
-const MAX_RESPONSE_LINE_BYTES: usize = 4 * 1024 * 1024; // 4 MB
+pub const MAX_RESPONSE_LINE_BYTES: usize = 4 * 1024 * 1024; // 4 MB
 
 /// stdout から応答1行を上限付きで読み取る。
 /// `BufRead::read_line` と同じ契約 (末尾改行を含む、EOF で部分行を返す)
