@@ -425,6 +425,218 @@ const ActionItemsList = (props: {
 };
 
 // ============================================================================
+// Breeze × Kaname 共通連絡先カード
+// ============================================================================
+
+interface ContactCardBindingDto {
+  email: string;
+  display_name: string | null;
+  breeze_identity_pub: string | null;
+  breeze_safety_number: string | null;
+  contact_card_updated_at: string | null;
+}
+
+interface ContactCardExportResponse {
+  json: string;
+  email: string;
+  identity_pub: string;
+  safety_number: string;
+}
+
+const downloadJson = (json: string, filename: string) => {
+  const blob = new Blob([json], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+};
+
+const ContactCardPanel = () => {
+  const [cards, setCards] = createSignal<ContactCardBindingDto[]>([]);
+  const [contactEmail, setContactEmail] = createSignal("");
+  const [exported, setExported] = createSignal<ContactCardExportResponse | null>(null);
+  const [msg, setMsg] = createSignal<{ ok: boolean; text: string } | null>(null);
+  const [busy, setBusy] = createSignal(false);
+
+  const refresh = async () => {
+    try {
+      setCards(await invoke<ContactCardBindingDto[]>("contact_card_list"));
+    } catch {
+      setCards([]);
+    }
+  };
+  createEffect(refresh);
+
+  const exportMine = async () => {
+    setBusy(true);
+    setMsg(null);
+    try {
+      const card = await invoke<ContactCardExportResponse>("contact_card_export", { name: null });
+      setExported(card);
+      downloadJson(card.json, "kaname-contact-card.contact.json");
+      setMsg({ ok: true, text: t("contactCard.exported") });
+    } catch (e) {
+      setMsg({ ok: false, text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const importFile = async (file: File) => {
+    setBusy(true);
+    setMsg(null);
+    try {
+      const text = await file.text();
+      await invoke("contact_card_import", {
+        req: {
+          card_json: text,
+          contact_email: contactEmail().trim() || null,
+        },
+      });
+      setMsg({ ok: true, text: t("contactCard.imported") });
+      await refresh();
+    } catch (e) {
+      setMsg({ ok: false, text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const exportStored = async (email: string) => {
+    setBusy(true);
+    setMsg(null);
+    try {
+      const stored = await invoke<{ email: string; json: string }>("contact_card_export_stored", { email });
+      downloadJson(stored.json, `kaname-contact-${stored.email.replace(/[^a-z0-9_-]/gi, "")}.contact.json`);
+      setMsg({ ok: true, text: t("contactCard.exported") });
+    } catch (e) {
+      setMsg({ ok: false, text: String(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div style={{
+      background: "#0D1219", border: "1px solid #1F2833",
+      "border-radius": "8px", padding: "14px",
+    }}>
+      <div style={{ "font-size": "13px", "font-weight": "600", "margin-bottom": "8px" }}>
+        {t("contactCard.title")}
+      </div>
+      <div style={{ "font-size": "11px", color: "#8B96A5", "margin-bottom": "10px" }}>
+        {t("contactCard.intro")}
+      </div>
+      <div style={{ display: "flex", gap: "8px", "align-items": "center", "flex-wrap": "wrap" }}>
+        <button
+          disabled={busy()}
+          onClick={exportMine}
+          style={{
+            background: "#00C4CC20", color: "#00C4CC", border: "none",
+            "border-radius": "4px", padding: "4px 10px", "font-size": "11px",
+            cursor: busy() ? "default" : "pointer",
+          }}
+        >
+          {t("contactCard.exportMine")}
+        </button>
+        <input
+          type="email"
+          placeholder={t("contactCard.linkEmailPlaceholder")}
+          value={contactEmail()}
+          onInput={e => setContactEmail(e.currentTarget.value)}
+          style={{
+            background: "#0A0E14", color: "#D7DEE7", border: "1px solid #2A3441",
+            "border-radius": "4px", padding: "5px 8px", "font-size": "11px", width: "230px",
+          }}
+        />
+        <label style={{
+          background: "#1A2129", color: "#8B96A5", border: "1px solid #2A3441",
+          "border-radius": "4px", padding: "4px 10px", "font-size": "11px", cursor: "pointer",
+        }}>
+          {t("contactCard.import")}
+          <input
+            type="file"
+            accept=".json,.contact.json,application/json"
+            style={{ display: "none" }}
+            onChange={e => {
+              const file = e.currentTarget.files?.[0];
+              if (file) void importFile(file);
+              e.currentTarget.value = "";
+            }}
+          />
+        </label>
+      </div>
+      <div style={{ "font-size": "10px", color: "#6B7A94", "margin-top": "6px" }}>
+        {t("contactCard.oobvHint")}
+      </div>
+      <Show when={exported()}>
+        {(card) => (
+          <div style={{ "margin-top": "8px" }}>
+            <div style={{ "font-family": "monospace", "font-size": "10px", color: "#6B7A94" }}>
+              {t("contactCard.ownSafety", { number: card().safety_number })}
+            </div>
+            <textarea
+              readOnly
+              value={card().json}
+              rows={4}
+              style={{
+                width: "100%", "margin-top": "4px", background: "#0A0E14", color: "#8B96A5",
+                border: "1px solid #1F2833", "border-radius": "4px", "font-size": "10px",
+                "font-family": "monospace", "box-sizing": "border-box",
+              }}
+            />
+          </div>
+        )}
+      </Show>
+      <Show when={cards().length > 0}>
+        <div style={{ "margin-top": "10px" }}>
+          <For each={cards()}>
+            {(c) => (
+              <div style={{
+                padding: "6px 8px", "margin-top": "4px", background: "#0A0E14",
+                border: "1px solid #1F2833", "border-radius": "4px", "font-size": "10px",
+                color: "#8B96A5",
+              }}>
+                <div style={{ color: "#D0D5DD" }}>{c.display_name || c.email} <span style={{ color: "#6B7A94" }}>{c.email}</span></div>
+                <Show when={c.breeze_identity_pub}>
+                  <div style={{ "font-family": "monospace", "margin-top": "2px", "word-break": "break-all" }}>
+                    {t("contactCard.breezePub", { key: (c.breeze_identity_pub ?? "").slice(0, 24) })}
+                  </div>
+                  <div style={{ "font-family": "monospace", "margin-top": "2px" }}>
+                    {t("contactCard.breezeSafety", { number: c.breeze_safety_number ?? "" })}
+                  </div>
+                </Show>
+                <button
+                  disabled={busy()}
+                  onClick={() => void exportStored(c.email)}
+                  style={{
+                    background: "#1A2129", color: "#8B96A5", border: "1px solid #2A3441",
+                    "border-radius": "4px", padding: "2px 8px", "font-size": "10px",
+                    "margin-top": "4px", cursor: busy() ? "default" : "pointer",
+                  }}
+                >
+                  {t("contactCard.exportStored")}
+                </button>
+              </div>
+            )}
+          </For>
+        </div>
+      </Show>
+      <Show when={msg()}>
+        <div style={{
+          "font-size": "10px", "margin-top": "6px",
+          color: msg()!.ok ? "#34D399" : "#FF6B70",
+        }}>
+          {msg()!.text}
+        </div>
+      </Show>
+    </div>
+  );
+};
+
+// ============================================================================
 // メインダッシュボード
 // ============================================================================
 
@@ -527,6 +739,7 @@ export const SecurityDashboard = (props: { selectedEmailId: string | null }) => 
       {/* AI アクセス監査ログ */}
       <AiAccessLog entries={accessLog()} />
       <AuditTrail view={auditLog()} />
+      <ContactCardPanel />
 
       {/* アクションアイテム */}
       <div style={{

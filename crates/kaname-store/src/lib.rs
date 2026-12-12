@@ -231,6 +231,18 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 INSERT OR IGNORE INTO schema_migrations (version) VALUES (0);
 "#;
 
+/// スキーマ V1: Breeze × Kaname 共通連絡先カードの紐付け。
+///
+/// カード全体 (未知の前方互換項目を含む) を暗号化 DB 内に保持し、
+/// 表示・照合に必要な Breeze 公開鍵と安全番号を列として取り出す。
+pub const SCHEMA_V1: &str = r#"
+ALTER TABLE contacts ADD COLUMN breeze_identity_pub TEXT;
+ALTER TABLE contacts ADD COLUMN breeze_safety_number TEXT;
+ALTER TABLE contacts ADD COLUMN contact_card_json TEXT;
+ALTER TABLE contacts ADD COLUMN contact_card_updated_at TEXT;
+INSERT OR IGNORE INTO schema_migrations (version) VALUES (1);
+"#;
+
 // ============================================================================
 // SenderProfile — BEC 判定用の送信者データ
 // ============================================================================
@@ -251,6 +263,23 @@ pub struct SenderProfile {
     pub first_seen_at: Option<String>,
     /// 最終受信時刻 (RFC 3339)。
     pub last_seen_at: Option<String>,
+}
+
+/// 連絡先に紐付いた共通連絡先カードの表示用データ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContactCardBinding {
+    /// 連絡先のメールアドレス。
+    pub email: String,
+    /// 連絡先の表示名。
+    pub display_name: Option<String>,
+    /// Breeze の身元公開鍵 (base64)。
+    pub breeze_identity_pub: Option<String>,
+    /// Breeze の安全番号 (表示形)。
+    pub breeze_safety_number: Option<String>,
+    /// 検証済みカード JSON 全体 (未知項目を含む)。
+    pub contact_card_json: Option<String>,
+    /// カード取り込み日時 (RFC 3339)。
+    pub contact_card_updated_at: Option<String>,
 }
 
 // ============================================================================
@@ -316,8 +345,11 @@ impl Store {
             tracing::info!("マイグレーション V0 適用完了");
         }
 
-        // 将来のマイグレーションはここに追加
-        // if version < 1 { conn.execute_batch(SCHEMA_V1)?; }
+        if version < 1 {
+            conn.execute_batch(SCHEMA_V1)
+                .map_err(|e| StoreError::Migration(1, e.to_string()))?;
+            tracing::info!("マイグレーション V1 適用完了");
+        }
 
         Ok(())
     }
@@ -826,6 +858,138 @@ impl Store {
 
         Ok(())
     }
+
+    /// 検証済みの共通連絡先カードを連絡先へ紐付けて保存する。
+    ///
+    /// `breeze_identity_pub` / `breeze_safety_number` はカードの breeze 節から
+    /// 取り出した公開情報。カード全体は未知項目を失わないよう JSON のまま
+    /// `contact_card_json` に保持する。既存連絡先に別の Breeze 公開鍵が
+    /// 既に保存されている場合は、身元の無言の入れ替わりを防ぐため拒否する。
+    pub async fn upsert_contact_card(
+        &self,
+        account_id: &str,
+        email: &str,
+        display_name: Option<&str>,
+        breeze_identity_pub: Option<&str>,
+        breeze_safety_number: Option<&str>,
+        contact_card_json: &str,
+    ) -> Result<(), StoreError> {
+        validate_text_field(account_id, "account_id", 256)?;
+        validate_text_field(email, "email", 320)?;
+        if let Some(name) = display_name {
+            validate_text_field(name, "display_name", 256)?;
+        }
+        if let Some(pub_key) = breeze_identity_pub {
+            validate_text_field(pub_key, "breeze_identity_pub", 256)?;
+        }
+        if let Some(safety) = breeze_safety_number {
+            validate_text_field(safety, "breeze_safety_number", 128)?;
+        }
+        validate_text_field(contact_card_json, "contact_card_json", 70_000)?;
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StoreError::Db("ロック取得失敗".into()))?;
+        Self::ensure_account_sync(&conn, account_id)?;
+
+        let existing: Option<Option<String>> = conn
+            .query_row(
+                "SELECT breeze_identity_pub FROM contacts WHERE account_id = ?1 AND email = ?2;",
+                params![account_id, email],
+                |row| row.get(0),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(StoreError::Db(other.to_string())),
+            })?;
+        if let (Some(Some(existing_pub)), Some(new_pub)) = (&existing, breeze_identity_pub) {
+            if existing_pub != new_pub {
+                return Err(StoreError::ContactCardKeyConflict);
+            }
+        }
+
+        let id = sha256_hex(format!("{account_id}:{email}").as_bytes());
+        conn.execute(
+            "INSERT INTO contacts                 (id, account_id, email, display_name, breeze_identity_pub,                  breeze_safety_number, contact_card_json, contact_card_updated_at)              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,                      strftime('%Y-%m-%dT%H:%M:%SZ','now'))              ON CONFLICT (account_id, email) DO UPDATE SET                 display_name = COALESCE(?4, display_name),                 breeze_identity_pub = COALESCE(?5, breeze_identity_pub),                 breeze_safety_number = COALESCE(?6, breeze_safety_number),                 contact_card_json = ?7,                 contact_card_updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now');",
+            params![
+                id,
+                account_id,
+                email,
+                display_name,
+                breeze_identity_pub,
+                breeze_safety_number,
+                contact_card_json
+            ],
+        )
+        .map_err(|e| StoreError::Db(e.to_string()))?;
+        Ok(())
+    }
+
+    /// 連絡先に紐付いた共通連絡先カードを返す。
+    pub async fn contact_card_binding(
+        &self,
+        account_id: &str,
+        email: &str,
+    ) -> Result<Option<ContactCardBinding>, StoreError> {
+        validate_text_field(account_id, "account_id", 256)?;
+        validate_text_field(email, "email", 320)?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StoreError::Db("ロック取得失敗".into()))?;
+        let result = conn.query_row(
+            "SELECT email, display_name, breeze_identity_pub, breeze_safety_number,                     contact_card_json, contact_card_updated_at              FROM contacts WHERE account_id = ?1 AND email = ?2;",
+            params![account_id, email],
+            |row| {
+                Ok(ContactCardBinding {
+                    email: row.get(0)?,
+                    display_name: row.get(1)?,
+                    breeze_identity_pub: row.get(2)?,
+                    breeze_safety_number: row.get(3)?,
+                    contact_card_json: row.get(4)?,
+                    contact_card_updated_at: row.get(5)?,
+                })
+            },
+        );
+        match result {
+            Ok(binding) => Ok(Some(binding)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(StoreError::Db(e.to_string())),
+        }
+    }
+
+    /// カードが保存されている連絡先の一覧を返す (表示用、最大 5,000 件)。
+    pub async fn list_contact_card_bindings(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<ContactCardBinding>, StoreError> {
+        validate_text_field(account_id, "account_id", 256)?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StoreError::Db("ロック取得失敗".into()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT email, display_name, breeze_identity_pub, breeze_safety_number,                         contact_card_json, contact_card_updated_at                  FROM contacts                  WHERE account_id = ?1 AND contact_card_json IS NOT NULL                  ORDER BY contact_card_updated_at DESC LIMIT 5000;",
+            )
+            .map_err(|e| StoreError::Db(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![account_id], |row| {
+                Ok(ContactCardBinding {
+                    email: row.get(0)?,
+                    display_name: row.get(1)?,
+                    breeze_identity_pub: row.get(2)?,
+                    breeze_safety_number: row.get(3)?,
+                    contact_card_json: row.get(4)?,
+                    contact_card_updated_at: row.get(5)?,
+                })
+            })
+            .map_err(|e| StoreError::Db(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| StoreError::Db(e.to_string()))
+    }
 }
 
 // ============================================================================
@@ -922,6 +1086,10 @@ pub enum StoreError {
     /// ファイル I/O エラー。
     #[error("IO エラー: {0}")]
     Io(#[from] std::io::Error),
+
+    /// 連絡先に別の Breeze 公開鍵が既に紐付いている。
+    #[error("この連絡先には別の Breeze 公開鍵が既に保存されています")]
+    ContactCardKeyConflict,
 
     /// 入力バリデーション失敗 (NULL バイト / 過剰長)。
     #[error("入力不正: {field} — {reason}")]
@@ -2748,5 +2916,134 @@ mod message_persistence_tests {
             .unwrap()
         };
         assert_eq!(count, 1);
+    }
+    #[tokio::test]
+    async fn contact_cardを連絡先へ保存し読み出せる() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("test.db"), &"A".repeat(64))
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        seed_account(&store, "acct1").await;
+
+        store
+            .upsert_contact_card(
+                "acct1",
+                "bob@example.com",
+                Some("Bob"),
+                Some("cHVi"),
+                Some("12345 67890"),
+                r#"{"format":"mi-contact-card","future":{"kept":true}}"#,
+            )
+            .await
+            .unwrap();
+
+        let binding = store
+            .contact_card_binding("acct1", "bob@example.com")
+            .await
+            .unwrap()
+            .expect("カードが保存されているはず");
+        assert_eq!(binding.email, "bob@example.com");
+        assert_eq!(binding.display_name.as_deref(), Some("Bob"));
+        assert_eq!(binding.breeze_identity_pub.as_deref(), Some("cHVi"));
+        assert_eq!(
+            binding.contact_card_json.as_deref(),
+            Some(r#"{"format":"mi-contact-card","future":{"kept":true}}"#)
+        );
+        assert!(binding.contact_card_updated_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn contact_card一覧はカード保有連絡先だけ返す() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("test.db"), &"A".repeat(64))
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        seed_account(&store, "acct1").await;
+        store
+            .record_received("acct1", "plain@example.com", None, None)
+            .await
+            .unwrap();
+        store
+            .upsert_contact_card(
+                "acct1",
+                "bob@example.com",
+                None,
+                Some("cHVi"),
+                Some("12345 67890"),
+                r#"{"format":"mi-contact-card"}"#,
+            )
+            .await
+            .unwrap();
+
+        let rows = store.list_contact_card_bindings("acct1").await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].email, "bob@example.com");
+    }
+
+    #[tokio::test]
+    async fn contact_cardの別鍵への無言の入れ替わりを拒否する() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("test.db"), &"A".repeat(64))
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        seed_account(&store, "acct1").await;
+        store
+            .upsert_contact_card(
+                "acct1",
+                "bob@example.com",
+                None,
+                Some("b2xk"),
+                Some("11111 11111"),
+                r#"{"card":1}"#,
+            )
+            .await
+            .unwrap();
+        let err = store
+            .upsert_contact_card(
+                "acct1",
+                "bob@example.com",
+                None,
+                Some("bmV3"),
+                Some("22222 22222"),
+                r#"{"card":2}"#,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::ContactCardKeyConflict));
+    }
+
+    #[tokio::test]
+    async fn contact_card再保存は同じ鍵なら未知項目_jsonを更新できる() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("test.db"), &"A".repeat(64))
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        seed_account(&store, "acct1").await;
+        for json in [r#"{"card":1}"#, r#"{"card":2,"future":"kept"}"#] {
+            store
+                .upsert_contact_card(
+                    "acct1",
+                    "bob@example.com",
+                    None,
+                    Some("c2FtZQ"),
+                    Some("11111 11111"),
+                    json,
+                )
+                .await
+                .unwrap();
+        }
+        let binding = store
+            .contact_card_binding("acct1", "bob@example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            binding.contact_card_json.as_deref(),
+            Some(r#"{"card":2,"future":"kept"}"#)
+        );
     }
 }

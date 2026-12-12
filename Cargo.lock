@@ -2674,6 +2674,8 @@ dependencies = [
 name = "kaname-mls"
 version = "0.7.2"
 dependencies = [
+ "base64 0.22.1",
+ "chrono",
  "ciborium",
  "openmls",
  "openmls_basic_credential",

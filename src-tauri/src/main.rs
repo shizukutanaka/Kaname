@@ -312,6 +312,36 @@ async fn mls_mark_verified(to: String) -> Result<String, String> {
     commands::mls_mark_verified(to).await
 }
 
+/// 自分の共通連絡先カード JSON を生成する (ローカル処理)。
+#[tauri::command]
+async fn contact_card_export(
+    name: Option<String>,
+) -> Result<commands::ContactCardExportResponse, String> {
+    commands::contact_card_export(name).await
+}
+
+/// 共通連絡先カードを検証して連絡先へ保存する (ローカル処理)。
+#[tauri::command]
+async fn contact_card_import(
+    req: commands::ContactCardImportRequest,
+) -> Result<commands::ContactCardImportResponse, String> {
+    commands::contact_card_import(req).await
+}
+
+/// カードが紐付いた連絡先一覧を返す。
+#[tauri::command]
+async fn contact_card_list() -> Result<Vec<commands::ContactCardBindingDto>, String> {
+    commands::contact_card_list().await
+}
+
+/// 保存済みカードを未知項目込みで再書き出しする。
+#[tauri::command]
+async fn contact_card_export_stored(
+    email: String,
+) -> Result<commands::StoredContactCardExportResponse, String> {
+    commands::contact_card_export_stored(email).await
+}
+
 // ============================================================================
 // トレイアイコンセットアップ
 // ============================================================================
@@ -458,6 +488,11 @@ fn main() {
             mls_start_conversation,
             mls_send_encrypted,
             mls_mark_verified,
+            // Breeze × Kaname 共通連絡先カード
+            contact_card_export,
+            contact_card_import,
+            contact_card_list,
+            contact_card_export_stored,
         ])
         .build(tauri::generate_context!())
         .expect("Failed to build Tauri application");
