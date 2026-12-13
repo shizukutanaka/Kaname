@@ -10300,8 +10300,19 @@ pub fn has_conflicting_mime_headers(raw: &[u8]) -> bool {
 #[must_use]
 pub fn has_uuencode_payload(raw: &[u8]) -> bool {
     let text = String::from_utf8_lossy(raw);
-    // 巨大メールでも先頭 1 MiB で十分 — 断片化は行単位なので境界跨ぎは許容
-    let scan = &text[..text.len().min(1024 * 1024)];
+    // 巨大メールでも先頭 1 MiB で十分 — 断片化は行単位なので境界跨ぎは許容。
+    // ただし切り詰め位置がマルチバイト文字の途中を指すとスライスがパニックする
+    // ため、直近の文字境界まで後退させてから切る (html_smuggling::analyze と同型)。
+    const MAX_SCAN_BYTES: usize = 1024 * 1024;
+    let scan = if text.len() > MAX_SCAN_BYTES {
+        let mut boundary = MAX_SCAN_BYTES;
+        while boundary > 0 && !text.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        &text[..boundary]
+    } else {
+        &text[..]
+    };
     for l in scan.lines() {
         let l = l.trim_end();
         let Some(rest) = l
@@ -107800,6 +107811,30 @@ mod tests {
         assert!(!has_uuencode_payload(
             b"Content-Type: text/plain\r\n\r\nplain"
         ));
+    }
+
+    #[test]
+    fn uuencode_payload_は1mib切り詰め位置のマルチバイト文字でpanicしない() {
+        // 1MiB の切り詰め境界が3バイト文字 'あ' の途中に来る入力。
+        // 文字境界へ後退しない実装では `byte index ... is not a char
+        // boundary` で panic していた。
+        let mut input = vec![b'a'; 1024 * 1024 - 1];
+        input.extend_from_slice("あ".as_bytes());
+        input.extend_from_slice(&vec![b'b'; 16]);
+        assert!(!has_uuencode_payload(&input));
+    }
+
+    #[test]
+    fn uuencode_payload_は境界跨ぎでも1mib以内のbegin行を検出する() {
+        // begin 行は走査範囲 (1MiB) 内にあり、末尾のパディングが
+        // 切り詰め位置をマルチバイト文字の途中に置く。後退後も従来どおり検出。
+        let begin = b"begin 644 x.exe\n";
+        let mut input = Vec::with_capacity(1024 * 1024 + 32);
+        input.extend_from_slice(begin);
+        input.extend_from_slice(&vec![b'a'; 1024 * 1024 - 1 - begin.len()]);
+        input.extend_from_slice("あ".as_bytes());
+        input.extend_from_slice(&vec![b'b'; 16]);
+        assert!(has_uuencode_payload(&input));
     }
 
     #[test]
