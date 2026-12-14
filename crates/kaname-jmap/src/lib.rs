@@ -1307,6 +1307,34 @@ fn build_raw_message(
     raw
 }
 
+/// kaname-ui の会話書き出し用。送信・アップロードせずローカル .eml だけを生成する。
+pub fn build_transcript_eml(
+    subject: &str,
+    date: &str,
+    body: &str,
+    json: Vec<u8>,
+) -> Result<String, JmapError> {
+    if subject.chars().chain(date.chars()).any(char::is_control) {
+        return Err(JmapError::InvalidInput(
+            "会話ヘッダーに制御文字があります".into(),
+        ));
+    }
+    let raw = build_raw_message(
+        "transcript@kaname.invalid",
+        "undisclosed-recipients:;",
+        subject,
+        body,
+        &format!("<{}@kaname.invalid>", uuid::Uuid::new_v4().simple()),
+        date,
+        &[OutgoingAttachment {
+            filename: "transcript.json".into(),
+            mime_type: "application/json".into(),
+            data: json,
+        }],
+    );
+    Ok(format!("X-Mi-Transcript: 1\r\n{raw}"))
+}
+
 /// RFC 2183/5987 の添付名パラメータ (`name=`, `filename=`) のペア。
 ///
 /// ASCII の安全な名前は `name="…"`/`filename="…"` の quoted-string、

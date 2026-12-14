@@ -119,6 +119,16 @@ async fn mail_import_eml(path: String) -> Result<commands::ImportedEmail, String
     commands::mail_import_eml(path).await
 }
 
+#[tauri::command]
+async fn transcript_import_eml(path: String) -> Result<commands::TranscriptImport, String> {
+    commands::transcript_import_eml(path).await
+}
+
+#[tauri::command]
+async fn transcript_export_thread(paths: Vec<String>) -> Result<String, String> {
+    commands::transcript_export_thread(paths).await
+}
+
 /// フォルダ内の .eml を一括解析し、キャンペーン検出も行う。
 ///
 /// `kaname-radar` (PCR) は複数メールを見比べて初めて機能するため、
@@ -454,6 +464,8 @@ fn main() {
             oobv_verify,
             // 実メールの入口 (ローカル .eml インポート)
             mail_import_eml,
+            transcript_import_eml,
+            transcript_export_thread,
             mail_scan_folder,
             // JMAP サーバとの実接続 (受信・送信)
             mail_connect,
