@@ -159,7 +159,8 @@ fn scan_json(value: &Value, depth: usize, path: &str) -> Result<(), ContactCardE
     }
 }
 
-fn decode_identity_pub(identity_pub: &str) -> Option<Vec<u8>> {
+/// kaname-mls のカードと会話で共用する正準 base64 公開鍵の復号。
+pub(crate) fn decode_identity_pub(identity_pub: &str) -> Option<Vec<u8>> {
     if identity_pub.len() > 256 || identity_pub.len() % 4 != 0 {
         return None;
     }
@@ -174,7 +175,8 @@ fn valid_created(value: &str) -> bool {
     value.len() <= 64 && DateTime::parse_from_rfc3339(value).is_ok()
 }
 
-fn valid_card_email(value: &str) -> bool {
+/// kaname-mls のカードと会話で共用するメールアドレスの形式検査。
+pub(crate) fn valid_card_email(value: &str) -> bool {
     if !clean_text(value, 254) || value.chars().any(char::is_whitespace) {
         return false;
     }

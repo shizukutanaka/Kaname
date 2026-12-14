@@ -106,6 +106,7 @@ impl Ciphersuite {
 pub use mls_types::*;
 
 pub mod contact_card;
+pub mod transcript;
 
 // ============================================================================
 // アイデンティティ

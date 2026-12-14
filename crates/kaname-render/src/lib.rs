@@ -132712,6 +132712,44 @@ pub fn extract_mls_key_packages(raw: &[u8]) -> Vec<Vec<u8>> {
     extract_parts_by_media_type(raw, "application", "mls-key-package")
 }
 
+/// kaname-ui から kaname-mls に渡す外側の transcript.json 添付だけを復号する。
+pub fn extract_transcript_json(raw: &[u8]) -> Result<Option<Vec<u8>>, RenderError> {
+    let Some(msg) = MessageParser::default().parse(raw) else {
+        return Ok(None);
+    };
+    let Some(root) = msg.parts.first() else {
+        return Ok(None);
+    };
+    let mut parts = root
+        .sub_parts()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|&id| msg.part(id));
+    let mut named = parts.clone().filter(|p| {
+        p.is_content_type("application", "json")
+            && (p.attachment_name() == Some("transcript.json")
+                || p.content_type().and_then(|ct| ct.attribute("name")) == Some("transcript.json"))
+    });
+    let Some(part) = named.next() else {
+        return Ok(None);
+    };
+    if named.next().is_some() {
+        return Err(RenderError::Parse("transcript.json が複数あります".into()));
+    }
+    if !root.is_content_type("multipart", "mixed")
+        || !parts.any(|p| p.is_content_type("text", "plain"))
+        || part.content_type().and_then(|ct| ct.attribute("name")) != Some("transcript.json")
+        || !part
+            .content_disposition()
+            .is_some_and(|cd| cd.is_attachment())
+    {
+        return Err(RenderError::Parse(
+            "transcript.json の MIME 形式が不正です".into(),
+        ));
+    }
+    Ok(Some(part_contents(part).to_vec()))
+}
+
 /// 指定 Content-Type のパート内容を multipart を再帰走査して取り出す
 /// (入れ子 `message/rfc822` を含む)。`Content-Disposition` を問わず
 /// 全パートを検査するため、インライン挿入にも対応する。

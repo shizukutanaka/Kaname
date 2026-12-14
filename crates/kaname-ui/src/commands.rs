@@ -4,7 +4,10 @@
 //! Tauri マクロを使わずに純粋な async fn として定義し、
 //! src-tauri で `#[tauri::command]` を付けて登録する。
 
+use kaname_mls::transcript::{self, ThreadMail, Transcript};
 use serde::{Deserialize, Serialize};
+use std::io;
+use std::path::Path;
 use tracing::{error, info, instrument, warn};
 
 // ── レスポンス型 ─────────────────────────────────────────────────────────────
@@ -275,6 +278,144 @@ pub async fn mail_analyze_bytes(bytes: Vec<u8>) -> Result<ImportedEmail, String>
         return Err("メールが大きすぎます (50MB 超)".to_string());
     }
     analyze_raw_email(&bytes).await
+}
+
+/// カード照合は端末内だけの付加情報。受け渡す JSON には含めない。
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TranscriptImport {
+    Email {
+        email: Box<ImportedEmail>,
+    },
+    Conversation {
+        transcript: Transcript,
+        /// participants と同じ添字。公開鍵の一致は発言者の認証ではない。
+        linked_emails: Vec<Option<String>>,
+    },
+}
+
+fn read_transcript_eml(path: &str) -> Result<Vec<u8>, &'static str> {
+    let path = Path::new(path);
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("eml"))
+        || !path.symlink_metadata().is_ok_and(|m| m.is_file())
+    {
+        return Err("ローカルの .eml ファイルを指定してください");
+    }
+    let file = std::fs::File::open(path).map_err(|_| "メールファイルを開けません")?;
+    let limit = transcript::MAX_EML_BYTES;
+    if file.metadata().is_ok_and(|m| m.len() > limit as u64) {
+        return Err(transcript::FILE_TOO_LARGE);
+    }
+    let mut bytes = Vec::new();
+    let mut bounded = io::Read::take(file, limit as u64 + 1);
+    io::Read::read_to_end(&mut bounded, &mut bytes).map_err(|_| "メールファイルを読めません")?;
+    if bytes.len() > limit {
+        return Err(transcript::FILE_TOO_LARGE);
+    }
+    Ok(bytes)
+}
+
+async fn linked_emails(t: &Transcript) -> Result<Vec<Option<String>>, String> {
+    if !t
+        .participants
+        .iter()
+        .any(|p| p.breeze_identity_pub.is_some())
+        || store_slot().lock().await.is_none()
+    {
+        return Ok(vec![None; t.participants.len()]);
+    }
+    let cards = contact_card_list().await?;
+    Ok(t.participants
+        .iter()
+        .map(|p| {
+            let key = p.breeze_identity_pub.as_ref()?;
+            let mut matches = cards
+                .iter()
+                .filter(|card| card.breeze_identity_pub.as_ref() == Some(key));
+            let card = matches.next()?;
+            // 自称アドレスだけで結び付けたり、複数の候補から恣意的に選んだりしない。
+            if matches.next().is_some()
+                || p.email.as_ref().is_some_and(|email| email != &card.email)
+            {
+                return None;
+            }
+            Some(card.email.clone())
+        })
+        .collect())
+}
+
+/// 会話を開く。対象添付がない場合だけ、同じバイト列を通常メールの解析に渡す。
+pub async fn transcript_import_eml(path: String) -> Result<TranscriptImport, String> {
+    let (bytes, parsed) = tokio::task::spawn_blocking(move || {
+        let bytes = read_transcript_eml(&path)?;
+        let parsed = kaname_render::extract_transcript_json(&bytes)
+            .map_err(|e| e.to_string())?
+            .map(|json| transcript::parse(&json))
+            .transpose()?;
+        Ok::<_, String>((bytes, parsed))
+    })
+    .await
+    .map_err(|_| "会話を読み込めません")??;
+    match parsed {
+        Some(transcript) => Ok(TranscriptImport::Conversation {
+            linked_emails: linked_emails(&transcript).await?,
+            transcript,
+        }),
+        None => Ok(TranscriptImport::Email {
+            email: Box::new(mail_analyze_bytes(bytes).await?),
+        }),
+    }
+}
+
+/// 選択したスレッドの .eml 原本を、保存用の単一の .eml に変換する。
+/// 履歴 DB の一覧はプレビューのみ・100 件上限のため、書き出し元にしない。
+pub async fn transcript_export_thread(paths: Vec<String>) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        if paths.len() > transcript::MAX_MESSAGES {
+            return Err(transcript::TOO_MANY_MESSAGES);
+        }
+        let mut mails = Vec::with_capacity(paths.len());
+        let mut total = 0;
+        for path in paths {
+            let bytes = read_transcript_eml(&path)?;
+            let env = kaname_render::parse(&bytes).map_err(|_| "メールを解析できません")?;
+            let [from] = env.from.as_slice() else {
+                return Err("差出人を1人に特定できません");
+            };
+            let mail = ThreadMail {
+                email: from.addr.as_string(),
+                name: from.display_name.clone(),
+                timestamp: env.date.ok_or("メールの Date がないか、日時が不正です")?,
+                subject: env.subject,
+                text: env.text_body.ok_or("メールの本文を取得できません")?,
+            };
+            total += mail.email.len()
+                + mail.name.as_ref().map_or(0, String::len)
+                + mail.subject.as_ref().map_or(0, String::len)
+                + mail.text.len();
+            if total > transcript::MAX_EML_BYTES {
+                return Err(transcript::FILE_TOO_LARGE);
+            }
+            mails.push(mail);
+        }
+        let parts = transcript::export_thread(mails)?;
+        let raw = kaname_jmap::build_transcript_eml(
+            &parts.subject,
+            &parts.date,
+            &parts.plain,
+            parts.json,
+        )
+        .map_err(|_| "会話の件名または日時が不正です")?;
+        if raw.len() > transcript::MAX_EML_BYTES {
+            return Err(transcript::FILE_TOO_LARGE);
+        }
+        Ok(raw)
+    })
+    .await
+    .map_err(|_| "会話を書き出せません")?
+    .map_err(String::from)
 }
 
 /// 「送信側が書き込んだヘッダの存在」だけを根拠とする警告に共通する末尾 (D571)。
@@ -12955,6 +13096,62 @@ async fn reset_globals() {
 #[allow(clippy::panic)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn transcript_links_only_unique_breeze_card_keys() -> Result<(), String> {
+        let _serial = test_serial().await;
+        reset_globals().await;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        history_open(
+            dir.path().join("local.db").to_string_lossy().into_owned(),
+            "00".repeat(32),
+        )
+        .await?;
+        let key = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=";
+        let card = serde_json::json!({
+            "format": "mi-contact-card", "version": 1, "name": "A",
+            "breeze": {"identity_pub": key, "safety_number": "95195 18059 21265 81893 10480 96788"},
+            "created": "2026-12-02T00:00:00.000Z"
+        });
+        let bind = |email: &str| ContactCardImportRequest {
+            card_json: card.to_string(),
+            contact_email: Some(email.to_string()),
+        };
+        contact_card_import(bind("alice@example.org")).await?;
+        let data = serde_json::json!({
+            "format": "mi-chat-transcript", "version": 1, "source_app": "breeze",
+            "participants": [
+                {"name": "A", "breeze_identity_pub": key},
+                {"name": "A", "email": "alice@example.org"},
+                {"name": "A", "email": "other@example.org", "breeze_identity_pub": key}
+            ],
+            "messages": [{"from": 0, "at": "2026-12-14T01:00:00Z", "text": "Hello"}]
+        });
+        let raw = kaname_jmap::build_transcript_eml(
+            "Chat",
+            "Mon, 14 Dec 2026 01:00:00 +0000",
+            "Hello",
+            data.to_string().into_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
+        let path = dir.path().join("chat.eml");
+        std::fs::write(&path, raw).map_err(|e| e.to_string())?;
+        let path = path.to_string_lossy().into_owned();
+        let TranscriptImport::Conversation {
+            transcript,
+            linked_emails: links,
+        } = transcript_import_eml(path).await?
+        else {
+            return Err("会話を検出できません".into());
+        };
+        assert_eq!(links, [Some("alice@example.org".to_string()), None, None]);
+        assert_eq!(transcript.participants[0].email, None);
+        assert_eq!(contact_card_list().await?.len(), 1);
+        contact_card_import(bind("another@example.org")).await?;
+        assert_eq!(linked_emails(&transcript).await?, [None, None, None]);
+        reset_globals().await;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn health_returns_ok() -> Result<(), String> {

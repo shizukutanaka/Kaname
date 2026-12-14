@@ -108,12 +108,54 @@ interface FolderScanResult {
   campaigns: CampaignSummary[];
 }
 
+interface Conversation {
+  kind: "conversation";
+  transcript: {
+    title?: string;
+    participants: { name: string; email?: string }[];
+    messages: { from: number; at: string; text: string }[];
+  };
+  linked_emails: (string | null)[];
+}
+
+type TranscriptImport = Conversation | { kind: "email"; email: ImportedEmail };
+
 export function EmlImport() {
   const [path, setPath] = createSignal("");
   const [result, setResult] = createSignal<ImportedEmail | null>(null);
   const [folder, setFolder] = createSignal<FolderScanResult | null>(null);
   const [error, setError] = createSignal<string | null>(null);
   const [loading, setLoading] = createSignal(false);
+  const [threadPaths, setThreadPaths] = createSignal("");
+  const [conversation, setConversation] = createSignal<Conversation | null>(null);
+  const paths = () => threadPaths().split("\n").map(p => p.trim()).filter(Boolean);
+
+  const transfer = async (mode: "open" | "export") => {
+    setLoading(true);
+    setError(null);
+    setResult(null);
+    setFolder(null);
+    setConversation(null);
+    try {
+      if (mode === "open") {
+        const r = await invoke<TranscriptImport>("transcript_import_eml", { path: paths()[0] });
+        if (r.kind === "email") setResult(r.email);
+        else setConversation(r);
+      } else {
+        const eml = await invoke<string>("transcript_export_thread", { paths: paths() });
+        const url = URL.createObjectURL(new Blob([eml], { type: "message/rfc822" }));
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "transcript.eml";
+        link.click();
+        URL.revokeObjectURL(url);
+      }
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setLoading(false);
+    }
+  };
 
   // フォルダ一括解析。kaname-radar (PCR) は複数メールを見比べて初めて
   // 機能するため、この経路でのみキャンペーン検出が有効になる。
@@ -127,6 +169,7 @@ export function EmlImport() {
     setError(null);
     setResult(null);
     setFolder(null);
+    setConversation(null);
     try {
       const r = await invoke<FolderScanResult>("mail_scan_folder", { path: p });
       setFolder(r);
@@ -147,6 +190,7 @@ export function EmlImport() {
     setError(null);
     setResult(null);
     setFolder(null);
+    setConversation(null);
     try {
       const r = await invoke<ImportedEmail>("mail_import_eml", { path: p });
       setResult(r);
@@ -215,6 +259,59 @@ export function EmlImport() {
           {t("eml.scanFolder")}
         </button>
       </div>
+
+      <details style={{ "margin-bottom": "16px", "font-size": "14px" }}>
+        <summary style={{ cursor: "pointer", "font-weight": "600" }}>{t("eml.transcript")}</summary>
+        <label style={{ display: "block", margin: "12px 0", "line-height": "1.6" }}>
+          {t("eml.transcriptPaths")}
+          <textarea
+            rows={3}
+            value={threadPaths()}
+            onInput={e => setThreadPaths(e.currentTarget.value)}
+            disabled={loading()}
+            placeholder="/path/to/message.eml"
+            style={{ display: "block", width: "100%", "box-sizing": "border-box", padding: "8px", "border-radius": "8px", border: "1px solid #C3CBD4" }}
+          />
+        </label>
+        <div style={{ display: "flex", gap: "8px", "flex-wrap": "wrap" }}>
+          <button disabled={loading() || paths().length !== 1} onClick={() => void transfer("open")}>
+            {t("eml.openTranscript")}
+          </button>
+          <button disabled={loading() || !paths().length} onClick={() => void transfer("export")}>
+            {t("eml.exportThread")}
+          </button>
+        </div>
+      </details>
+
+      <Show when={conversation()}>
+        {(view) => (
+          <section style={{ "overflow-wrap": "anywhere" }}>
+            <h3>{view().transcript.title || t("eml.transcript")}</h3>
+            <p>{t("eml.transcriptTrust")}</p>
+            <ol>
+              <For each={view().transcript.participants}>
+                {(p, index) => (
+                  <li>
+                    <bdi>{p.name}</bdi> <bdi>{p.email}</bdi>
+                    <Show when={view().linked_emails[index()]}>
+                      {email => <span> · {t("eml.cardMatch")} <bdi>{email()}</bdi></span>}
+                    </Show>
+                  </li>
+                )}
+              </For>
+            </ol>
+            <For each={view().transcript.messages} fallback={<p>{t("eml.emptyTranscript")}</p>}>
+              {m => (
+                <article style={{ "border-top": "1px solid #C3CBD4", padding: "12px 0" }}>
+                  <strong>#{m.from + 1} <bdi>{view().transcript.participants[m.from].name.slice(0, 100)}</bdi></strong>
+                  {" · "}<time>{m.at}</time>
+                  <div style={{ "white-space": "pre-wrap", "margin-top": "6px" }}>{m.text}</div>
+                </article>
+              )}
+            </For>
+          </section>
+        )}
+      </Show>
 
       <Show when={error()}>
         <div style={{
