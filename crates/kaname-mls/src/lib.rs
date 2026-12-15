@@ -76,11 +76,21 @@ mod mls_types {
     }
 
     /// 暗号スイート識別子。
+    ///
+    /// ワイヤー識別子の分離について (2026-12 棚卸し):
+    /// draft-ietf-mls-pq-ciphersuites は IANA 登録が未完了でコードポイントが
+    /// 暫定のため、Envelope CBOR 上の識別子は openmls の数値コードポイントや
+    /// Rust バリアント名に暗黙依存させず、Kaname 固有の安定文字列として
+    /// `#[serde(rename = ...)]` で明示する。openmls 側のコードポイントが
+    /// 確定・変更されても、変換は `to_openmls` 一箇所の更新で済む。
+    /// ワイヤー文字列は相互運用のため変更禁止 (Breeze 側も同じ文字列を読む)。
     #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
     pub enum Ciphersuite {
         /// MTI (デフォルト)。
+        #[serde(rename = "MlsX25519Aes128GcmSha256Ed25519")]
         MlsX25519Aes128GcmSha256Ed25519,
         /// PQC ハイブリッドプロファイル。
+        #[serde(rename = "KanameHybridPqc")]
         KanameHybridPqc,
     }
 }
@@ -1797,6 +1807,67 @@ mod tests {
         let restored = Envelope::from_cbor(&bytes).unwrap();
         assert_eq!(restored.epoch, 42);
         assert_eq!(restored.wire_bytes, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn ciphersuiteのopenmlsマッピングを固定() {
+        // 耐量子ドラフトは IANA 未登録でコードポイントが暫定。
+        // openmls 更新で対応関係が変わった場合にここで検出し、
+        // 無言の暗号プロファイル変更を防ぐ。
+        assert_eq!(
+            Ciphersuite::MlsX25519Aes128GcmSha256Ed25519.to_openmls(),
+            OpenmlsCiphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519
+        );
+        assert_eq!(
+            Ciphersuite::KanameHybridPqc.to_openmls(),
+            OpenmlsCiphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519
+        );
+    }
+
+    #[test]
+    fn ciphersuiteのワイヤー識別子はcborテキスト文字列で固定() {
+        // ワイヤー識別子は Kaname 固有の安定文字列 — バリアントのリネームや
+        // serde rename の除去で変わると Breeze/Kaname 間の相互運用が壊れる。
+        // CBOR テキスト文字列 (major type 3) としてのバイト列を固定する。
+        let cases: [(Ciphersuite, &[u8]); 2] = [
+            (
+                Ciphersuite::MlsX25519Aes128GcmSha256Ed25519,
+                b"MlsX25519Aes128GcmSha256Ed25519",
+            ),
+            (Ciphersuite::KanameHybridPqc, b"KanameHybridPqc"),
+        ];
+        for (suite, wire) in cases {
+            let mut buf = Vec::new();
+            ciborium::into_writer(&suite, &mut buf).unwrap();
+            // CBOR テキスト文字列ヘッダ: len < 24 は先頭バイトに埋め込み
+            // (0x60 + len)、24〜255 は 0x78 に続く 1 バイト長。
+            let payload = if wire.len() < 24 {
+                assert_eq!(buf[0], 0x60 + wire.len() as u8, "CBOR テキスト文字列ヘッダ");
+                &buf[1..]
+            } else {
+                assert_eq!(buf[0], 0x78, "CBOR テキスト文字列 1バイト長ヘッダ");
+                assert_eq!(buf[1] as usize, wire.len(), "テキスト長");
+                &buf[2..]
+            };
+            assert_eq!(payload, wire, "ワイヤー識別子のバイト列");
+
+            // Envelope 全体の CBOR にも同じ識別子が現れること。
+            let env = Envelope {
+                conversation_id: ConversationId([1u8; 32]),
+                epoch: 0,
+                kind: EnvelopeKind::Application,
+                ciphersuite: suite,
+                wire_bytes: vec![1],
+                welcome: None,
+            };
+            let env_bytes = env.to_cbor().unwrap();
+            assert!(
+                env_bytes.windows(wire.len()).any(|w| w == wire),
+                "Envelope CBOR 内に識別子 {wire:?} が現れるべき"
+            );
+            let restored = Envelope::from_cbor(&env_bytes).unwrap();
+            assert_eq!(restored.ciphersuite, suite);
+        }
     }
 
     #[test]
