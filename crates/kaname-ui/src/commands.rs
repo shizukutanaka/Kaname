@@ -13445,7 +13445,7 @@ mod tests {
         assert!(
             !r.body.srcdoc.contains("<a "),
             "text/plain 本文中の HTML が解釈されている: {}",
-            &r.body.srcdoc[..r.body.srcdoc.len().min(500)]
+            r.body.srcdoc.chars().take(500).collect::<String>()
         );
         assert!(
             r.body.srcdoc.contains("&lt;a "),

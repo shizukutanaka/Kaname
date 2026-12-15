@@ -2718,3 +2718,43 @@ mod tests {
         );
     }
 }
+#[cfg(test)]
+mod truncation_boundary_regression_tests {
+    use super::*;
+
+    fn straddling_input(cap: usize) -> String {
+        let mut input = "a".repeat(cap - 1);
+        input.push('é');
+        input.push_str("tail");
+        assert!(input.len() > cap);
+        assert!(!input.is_char_boundary(cap));
+        input
+    }
+
+    #[test]
+    fn eval_full_text_multibyte_straddling_cap_does_not_panic() {
+        const CAP: usize = 1024 * 1024;
+        let body = straddling_input(CAP);
+        let to: Vec<String> = Vec::new();
+        let edm_sets = std::collections::HashMap::new();
+        let ctx = EvalCtx {
+            body: &body,
+            subject: "",
+            size_bytes: body.len() as u64,
+            to: &to,
+            from: "me@example.com",
+            attachment_mimes: &[],
+            edm_sets: &edm_sets,
+            known_recipient_domains: &[],
+            our_domain: "",
+        };
+        let text = ctx.full_text();
+        assert!(text.len() <= CAP + 1);
+    }
+
+    #[test]
+    fn regex_input_multibyte_straddling_cap_does_not_panic() {
+        let input = straddling_input(MAX_REGEX_INPUT_BYTES);
+        assert!(!re_is_match("needle", &input));
+    }
+}

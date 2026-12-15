@@ -1468,3 +1468,33 @@ mod tests {
         );
     }
 }
+#[cfg(test)]
+mod truncation_boundary_regression_tests {
+    use super::*;
+
+    fn straddling_input() -> String {
+        let mut input = "a".repeat(MAX_UNTRUSTED_CONTENT_BYTES - 1);
+        input.push('é');
+        input.push_str("tail");
+        assert!(input.len() > MAX_UNTRUSTED_CONTENT_BYTES);
+        assert!(!input.is_char_boundary(MAX_UNTRUSTED_CONTENT_BYTES));
+        input
+    }
+
+    #[test]
+    fn from_network_multibyte_straddling_cap_does_not_panic() {
+        let content = Content::<Untrusted>::from_network(straddling_input(), "email-boundary");
+        assert_eq!(content.inner.len(), MAX_UNTRUSTED_CONTENT_BYTES - 1);
+    }
+
+    #[test]
+    fn from_attachment_multibyte_straddling_cap_does_not_panic() {
+        let content = Content::<Untrusted>::from_attachment(
+            straddling_input(),
+            "email-boundary",
+            "large.txt",
+            "text/plain",
+        );
+        assert_eq!(content.inner.len(), MAX_UNTRUSTED_CONTENT_BYTES - 1);
+    }
+}

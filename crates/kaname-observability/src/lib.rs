@@ -689,3 +689,19 @@ mod tests {
         );
     }
 }
+#[cfg(test)]
+mod truncation_boundary_regression_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_multibyte_straddling_cap_does_not_panic() {
+        const CAP: usize = 64 * 1024;
+        let mut input = "a".repeat(CAP - 1);
+        input.push('é');
+        input.push_str("tail");
+        assert!(input.len() > CAP);
+        assert!(!input.is_char_boundary(CAP));
+        let sanitized = PrivacySanitizer::sanitize(&input);
+        assert!(sanitized.contains("切り詰め"));
+    }
+}

@@ -1990,3 +1990,28 @@ mod rate_limit_tests {
         let _ = result; // panic しないことを確認
     }
 }
+#[cfg(test)]
+mod truncation_boundary_regression_tests {
+    use super::*;
+
+    fn straddling_input(cap: usize) -> String {
+        let mut input = "a".repeat(cap - 1);
+        input.push('é');
+        input.push_str("tail");
+        assert!(input.len() > cap);
+        assert!(!input.is_char_boundary(cap));
+        input
+    }
+
+    #[test]
+    fn screen_multibyte_straddling_cap_does_not_panic() {
+        let input = straddling_input(64 * 1024);
+        let _result = PromptScreener::new().screen(&input);
+    }
+
+    #[test]
+    fn audit_multibyte_straddling_cap_does_not_panic() {
+        let input = straddling_input(256 * 1024);
+        let _result = OutputAuditor::new().audit(&input);
+    }
+}
