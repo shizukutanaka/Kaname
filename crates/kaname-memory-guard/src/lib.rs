@@ -787,3 +787,19 @@ mod size_limit_tests {
         );
     }
 }
+#[cfg(test)]
+mod truncation_boundary_regression_tests {
+    use super::*;
+
+    #[test]
+    fn score_multibyte_straddling_cap_does_not_panic() {
+        const CAP: usize = 8 * 1024;
+        let mut hint = "a".repeat(CAP - 1);
+        hint.push('é');
+        hint.push_str("tail");
+        assert!(hint.len() > CAP);
+        assert!(!hint.is_char_boundary(CAP));
+        let score = TrustScorer::new().score(MemorySource::SystemGenerated, &hint);
+        assert!(score.is_finite());
+    }
+}

@@ -1204,3 +1204,19 @@ mod property_tests {
         }
     }
 }
+#[cfg(test)]
+mod truncation_boundary_regression_tests {
+    use super::*;
+
+    #[test]
+    fn extract_multibyte_straddling_cap_does_not_panic() {
+        const CAP: usize = 500_000;
+        let mut body = "a".repeat(CAP - 1);
+        body.push('é');
+        body.push_str("tail");
+        assert!(body.len() > CAP);
+        assert!(!body.is_char_boundary(CAP));
+        let features = EmailStyleFeatures::extract(&body, 10);
+        assert!(features.is_finite());
+    }
+}

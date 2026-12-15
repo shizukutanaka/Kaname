@@ -3385,3 +3385,18 @@ pub mod dmarc_verify;
 pub mod reply_to_spoof;
 /// SPF の DNS レコードによる独立検証。
 pub mod spf_verify;
+#[cfg(test)]
+mod truncation_boundary_regression_tests {
+    use super::*;
+
+    #[test]
+    fn truncate_to_char_boundary_multibyte_straddling_cap_does_not_panic() {
+        const CAP: usize = 100_000;
+        let mut input = "a".repeat(CAP - 1);
+        input.push('é');
+        input.push_str("tail");
+        assert!(input.len() > CAP);
+        assert!(!input.is_char_boundary(CAP));
+        assert_eq!(truncate_to_char_boundary(&input, CAP).len(), CAP - 1);
+    }
+}

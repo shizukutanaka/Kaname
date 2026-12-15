@@ -2914,3 +2914,18 @@ mod tests {
         assert!(checked_json_len(5, 1, 5).is_err());
     }
 }
+#[cfg(test)]
+mod truncation_boundary_regression_tests {
+    use super::*;
+
+    #[test]
+    fn head_at_char_boundary_multibyte_straddling_cap_does_not_panic() {
+        const CAP: usize = 40;
+        let mut input = "a".repeat(CAP - 1);
+        input.push('é');
+        input.push_str("tail");
+        assert!(input.len() > CAP);
+        assert!(!input.is_char_boundary(CAP));
+        assert_eq!(head_at_char_boundary(&input, CAP).len(), CAP - 1);
+    }
+}
