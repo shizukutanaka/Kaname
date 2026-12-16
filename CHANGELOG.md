@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+### Security — encoded-word Q-encoding と ICS CN 抽出の UTF-8 境界 panic を修正: `kaname-render` の Q-encoding `=XX` 復号を `&str` スライスではなくバイト単位の hex 復号へ変更し、非 ASCII を含む壊れた encoded-word 1 件でメール解析全体が止まる経路を閉じた。あわせて Calendar Guard の `;CN=` 探索を Unicode 大小写変換後の位置ではなく元文字列の ASCII 大小写無視バイト検索へ変更し、`ſ` のような大写化でバイト長が変わる文字を含む ICS 行での文字境界 panic を防いだ。
+
 ### Security — MLS 暗号スイートのワイヤー識別子を Rust バリアント名から明示分離: `kaname-mls` の `Ciphersuite` 両バリアントに `#[serde(rename = ...)]` (現行と同一文字列のためワイヤー形式は不変) を付与し、Envelope CBOR 上の識別子を Kaname 固有の安定文字列として明示した。draft-ietf-mls-pq-ciphersuites は IANA 登録未完了でコードポイントが暫定のため、openmls 側の確定・変更時の変換は `to_openmls` 一箇所の更新で済む構造を固定。あわせて openmls マッピングと CBOR ワイヤーバイト列を固定する回帰テスト 2 件を追加 (65 → 67 テスト)。
 
 ### Security — ARC の AMS 検証を RFC 8617 の連鎖評価に修正: `ARC-Message-Signature` の `i=` を DKIM AUID ではなく ARC instance 番号として扱い、連鎖有効性には最大 instance の AMS だけを必須検証する。転送で壊れた古い AMS は連鎖全体を fail にせず、LF-only メールでは最初の CRLFCRLF/LFLF の早い方を本文境界として扱う。

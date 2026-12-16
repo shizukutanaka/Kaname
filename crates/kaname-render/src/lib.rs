@@ -17678,7 +17678,18 @@ fn decode_ew_payload(enc: &str, payload: &str) -> Option<Vec<u8>> {
                     i += 1;
                 }
                 b'=' if i + 2 < pb.len() => {
-                    let h = u8::from_str_radix(&payload[i + 1..i + 3], 16).unwrap_or(b'?');
+                    let hex = |c: u8| -> Option<u8> {
+                        match c {
+                            b'0'..=b'9' => Some(c - b'0'),
+                            b'a'..=b'f' => Some(c - b'a' + 10),
+                            b'A'..=b'F' => Some(c - b'A' + 10),
+                            _ => None,
+                        }
+                    };
+                    let h = match (hex(pb[i + 1]), hex(pb[i + 2])) {
+                        (Some(hi), Some(lo)) => (hi << 4) | lo,
+                        _ => b'?',
+                    };
                     out.push(h);
                     i += 3;
                 }

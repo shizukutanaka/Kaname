@@ -512,8 +512,9 @@ impl Default for CalendarGuard {
 fn detect_unc_in_attendee(content: &str) -> Vec<CalendarRisk> {
     let mut risks = Vec::new();
     for line in content.lines() {
-        let upper = line.to_uppercase();
-        if !upper.starts_with("ATTENDEE") && !upper.starts_with("ORGANIZER") {
+        if !starts_with_ascii_case_insensitive(line, b"ATTENDEE")
+            && !starts_with_ascii_case_insensitive(line, b"ORGANIZER")
+        {
             continue;
         }
         // CN="..." または CN=... を抽出
@@ -528,10 +529,22 @@ fn detect_unc_in_attendee(content: &str) -> Vec<CalendarRisk> {
     risks
 }
 
+fn find_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> Option<usize> {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn starts_with_ascii_case_insensitive(s: &str, prefix: &[u8]) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
 /// CN パラメータ値を抽出する。`CN="value"` または `CN=value` 形式に対応。
 fn extract_cn_value(line: &str) -> Option<String> {
-    let upper = line.to_uppercase();
-    let cn_pos = upper.find(";CN=")?;
+    let cn_pos = find_ascii_case_insensitive(line, b";CN=")?;
     let rest = &line[cn_pos + 4..]; // skip ";CN="
     if let Some(rest_inner) = rest.strip_prefix('"') {
         // CN="quoted value"
@@ -551,8 +564,7 @@ fn extract_cn_value(line: &str) -> Option<String> {
 fn check_sequence_monotonicity(content: &str, known_sequence: u32) -> Option<CalendarRisk> {
     // SEQUENCE: の値を取得
     for line in content.lines() {
-        let upper = line.to_uppercase();
-        if upper.starts_with("SEQUENCE:") {
+        if starts_with_ascii_case_insensitive(line, b"SEQUENCE:") {
             let val_str = line[9..].trim();
             if let Ok(seq) = val_str.parse::<u32>() {
                 // seq == 0 は初回作成なので known_sequence == 0 のとき正常
@@ -831,8 +843,7 @@ fn extract_ics_urls(content: &str) -> Vec<String> {
 
 fn extract_organizer(content: &str) -> Option<String> {
     for line in content.lines() {
-        let upper = line.to_uppercase();
-        if upper.starts_with("ORGANIZER") {
+        if starts_with_ascii_case_insensitive(line, b"ORGANIZER") {
             return Some(line.to_string());
         }
     }
@@ -840,9 +851,9 @@ fn extract_organizer(content: &str) -> Option<String> {
 }
 
 fn extract_field(content: &str, field_name: &str) -> Option<String> {
-    let prefix = format!("{}:", field_name.to_uppercase());
+    let prefix = format!("{}:", field_name.to_ascii_uppercase());
     for line in content.lines() {
-        if line.to_uppercase().starts_with(&prefix) {
+        if starts_with_ascii_case_insensitive(line, prefix.as_bytes()) {
             return Some(line[prefix.len()..].trim().to_string());
         }
     }
@@ -1120,6 +1131,22 @@ END:VCALENDAR"#;
                 .iter()
                 .any(|r| matches!(r, CalendarRisk::UncPathInAttendeeCn { .. })),
             "ORGANIZER CN の UNC パスが検出されるべき"
+        );
+    }
+
+    #[test]
+    fn unicode_case_expansion_before_cn_does_not_panic() {
+        let g = guard();
+        let ics = "BEGIN:VCALENDAR\n\
+                   ATTENDEE;X=ſſſſſ;CN=//evil/share:mailto:victim@example.com\n\
+                   END:VCALENDAR";
+        let scan = g.analyze(ics);
+        assert!(
+            scan.risks
+                .iter()
+                .any(|r| matches!(r, CalendarRisk::UncPathInAttendeeCn { .. })),
+            "元文字列の正しい位置から CN を抽出して検出する: {:?}",
+            scan.risks
         );
     }
 
