@@ -1216,11 +1216,7 @@ fn parse_host_mechanism(
         match value {
             None => Some(None),
             Some("") => None,
-            Some(value) => value
-                .parse::<u32>()
-                .ok()
-                .filter(|prefix| *prefix <= max)
-                .map(Some),
+            Some(value) => parse_cidr_length(value, max).map(Some),
         }
     };
     let v4_prefix = parse_cidr(v4_cidr, 32)?;
@@ -1355,13 +1351,20 @@ fn status_for_qualifier(qualifier: char) -> SpfVerificationStatus {
     }
 }
 
+/// RFC 7208 の ip4-cidr-length / ip6-cidr-length / dual-cidr-length は
+/// DIGIT のみ (符号不可)。Rust の parse は先行 '+' を黙って受理してしまう
+/// ため、数字だけの値か先に確認する (DKIM の l=/t=/x= と同じ型の欠陥)。
+fn parse_cidr_length(value: &str, max: u32) -> Option<u32> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u32>().ok().filter(|prefix| *prefix <= max)
+}
+
 fn ip4_matches(ip: IpAddr, network: &str) -> Option<bool> {
     let (addr, prefix) = parse_network(network, 32)?;
     let network: std::net::Ipv4Addr = addr.parse().ok()?;
-    let prefix: u32 = prefix.parse().ok()?;
-    if prefix > 32 {
-        return None;
-    }
+    let prefix = parse_cidr_length(&prefix, 32)?;
     let IpAddr::V4(ip) = ip else {
         return Some(false);
     };
@@ -1377,10 +1380,7 @@ fn ip4_matches(ip: IpAddr, network: &str) -> Option<bool> {
 fn ip6_matches(ip: IpAddr, network: &str) -> Option<bool> {
     let (addr, prefix) = parse_network(network, 128)?;
     let network: std::net::Ipv6Addr = addr.parse().ok()?;
-    let prefix: u32 = prefix.parse().ok()?;
-    if prefix > 128 {
-        return None;
-    }
+    let prefix = parse_cidr_length(&prefix, 128)?;
     let IpAddr::V6(ip) = ip else {
         return Some(false);
     };
@@ -1482,6 +1482,50 @@ mod tests {
         let raw = message("192.0.2.10", "bounce@sender.example");
         let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
         assert_eq!(result.status, SpfVerificationStatus::Pass);
+    }
+
+    #[test]
+    fn direct_ip4_signed_cidr_is_neutral() {
+        let r = resolver(&[("sender.example", "v=spf1 ip4:192.0.2.0/+24 -all")]);
+        let raw = message("192.0.2.10", "bounce@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Neutral);
+    }
+
+    #[test]
+    fn direct_ip6_signed_cidr_is_neutral() {
+        let r = resolver(&[("sender.example", "v=spf1 ip6:2001:db8::/+64 -all")]);
+        let raw = message("2001:db8::10", "bounce@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Neutral);
+    }
+
+    #[test]
+    fn a_mechanism_signed_cidr_is_neutral() {
+        let mut r = resolver(&[("sender.example", "v=spf1 a/+24 -all")]);
+        r.a.insert(
+            "sender.example".to_string(),
+            vec!["192.0.2.1".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "bounce@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Neutral);
+    }
+
+    #[test]
+    fn mx_mechanism_signed_cidr_is_neutral() {
+        let mut r = resolver(&[("sender.example", "v=spf1 mx/+24 -all")]);
+        r.mx.insert(
+            "sender.example".to_string(),
+            vec!["mail.sender.example".to_string()],
+        );
+        r.a.insert(
+            "mail.sender.example".to_string(),
+            vec!["192.0.2.1".parse().expect("ip")],
+        );
+        let raw = message("192.0.2.10", "bounce@sender.example");
+        let result = verify_message(&r, raw.as_bytes(), None).expect("SPF を評価できる");
+        assert_eq!(result.status, SpfVerificationStatus::Neutral);
     }
 
     #[test]
