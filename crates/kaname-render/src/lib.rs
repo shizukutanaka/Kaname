@@ -51322,6 +51322,16 @@ fn has_spam_level_bad(bytes: &[u8]) -> bool {
     false
 }
 
+/// メールヘッダの数値値が有限な `f64` として読めるかを返す。
+///
+/// Rust の `f64` パースは `NaN`/`inf` を受理し、範囲外の指数表記
+/// (`1e999` 等) も infinity へ丸めて `Ok` を返す。検疫機スコアや
+/// 時刻の形検査でこれらを「正常な数値」として黙って通さないため、
+/// パース成功だけでなく有限性まで確認する。
+fn is_finite_f64_literal(value: &str) -> bool {
+    value.parse::<f64>().is_ok_and(|n| n.is_finite())
+}
+
 /// (D2970)。
 fn has_spam_score_bad(bytes: &[u8]) -> bool {
     let logical = spam_hdr_text(bytes);
@@ -51333,7 +51343,7 @@ fn has_spam_score_bad(bytes: &[u8]) -> bool {
         if let Some(v) = hit {
             let v = v.trim();
             // 数値 (小数点あり/なし)
-            let ok = v.parse::<f64>().is_ok() && !v.is_empty();
+            let ok = !v.is_empty() && is_finite_f64_literal(v);
             if !ok {
                 return true;
             }
@@ -54612,7 +54622,7 @@ fn has_content_dur_bad(bytes: &[u8]) -> bool {
         let low = l.to_ascii_lowercase();
         if let Some(v) = low.strip_prefix("content-duration:") {
             let t = v.trim();
-            if t.parse::<f64>().is_err() {
+            if !is_finite_f64_literal(t) {
                 return true;
             }
         }
@@ -56879,7 +56889,7 @@ fn has_xsdby_bad(bytes: &[u8]) -> bool {
 /// `X-Spamd-Processing-Time:` 欄の値が数値形でない (D3112 — 検疫機工数ずれ)。
 fn has_xsdpt_bad(bytes: &[u8]) -> bool {
     dc_each(bytes, &["x-spamd-processing-time:"], |t| {
-        t.is_empty() || t.parse::<f64>().is_err()
+        t.is_empty() || !is_finite_f64_literal(t)
     })
 }
 
@@ -56893,7 +56903,7 @@ fn has_xsdbar_bad(bytes: &[u8]) -> bool {
 /// `X-Amavis-SpamScore:`/`X-Amavis-Score:` 欄の値が数値形でない (D3114 — 検疫機得点ずれ)。
 fn has_xamsc_bad(bytes: &[u8]) -> bool {
     dc_each(bytes, &["x-amavis-spamscore:", "x-amavis-score:"], |t| {
-        t.is_empty() || t.parse::<f64>().is_err()
+        t.is_empty() || !is_finite_f64_literal(t)
     })
 }
 
@@ -57051,7 +57061,7 @@ fn has_xrpid_bad(bytes: &[u8]) -> bool {
 /// `X-Rspamd-Score:`/`X-Rspamd-Ip-Score:` 欄の値が数値形でない (D3108 — 走査機得点ずれ)。
 fn has_xrpsc_bad(bytes: &[u8]) -> bool {
     dc_each(bytes, &["x-rspamd-score:", "x-rspamd-ip-score:"], |t| {
-        t.is_empty() || t.parse::<f64>().is_err()
+        t.is_empty() || !is_finite_f64_literal(t)
     })
 }
 
@@ -57153,7 +57163,7 @@ fn has_xbcip_bad(bytes: &[u8]) -> bool {
 /// `X-Barracuda-Start-Time:` 欄の値が数値形でない (D3101 — 検疫網開始刻印ずれ)。
 fn has_xbctime_bad(bytes: &[u8]) -> bool {
     dc_each(bytes, &["x-barracuda-start-time:"], |t| {
-        t.is_empty() || t.parse::<f64>().is_err()
+        t.is_empty() || !is_finite_f64_literal(t)
     })
 }
 
@@ -57204,7 +57214,7 @@ fn has_xmdsc_bad(bytes: &[u8]) -> bool {
     dc_each(
         bytes,
         &["x-mimedefang-spam-score:", "x-fortimail-spam-score:"],
-        |t| t.is_empty() || t.parse::<f64>().is_err(),
+        |t| t.is_empty() || !is_finite_f64_literal(t),
     )
 }
 
@@ -138472,7 +138482,7 @@ fn d3108_xrpsc_bad() {
     assert!(has_xrpsc_bad(b"X-Rspamd-Ip-Score:\r\n\r\nbody"));
     assert!(!has_xrpsc_bad(b"X-Rspamd-Score: 10.5\r\n\r\nbody"));
     assert!(!has_xrpsc_bad(b"X-Rspamd-Score: -1.234\r\n\r\nbody"));
-    assert!(!has_xrpsc_bad(b"X-Rspamd-Ip-Score: NaN\r\n\r\nbody"));
+    assert!(has_xrpsc_bad(b"X-Rspamd-Ip-Score: NaN\r\n\r\nbody"));
     assert!(!has_xrpsc_bad(b"From: a@b\r\n\r\nbody"));
 }
 
@@ -138701,7 +138711,7 @@ fn d3123_xmdsc_bad() {
     assert!(has_xmdsc_bad(b"X-Fortimail-Spam-Score:\r\n\r\nbody"));
     assert!(!has_xmdsc_bad(b"X-MIMEDefang-Spam-Score: 12.5\r\n\r\nbody"));
     assert!(!has_xmdsc_bad(b"X-Fortimail-Spam-Score: -0.42\r\n\r\nbody"));
-    assert!(!has_xmdsc_bad(b"X-MIMEDefang-Spam-Score: NaN\r\n\r\nbody"));
+    assert!(has_xmdsc_bad(b"X-MIMEDefang-Spam-Score: NaN\r\n\r\nbody"));
     assert!(!has_xmdsc_bad(b"From: a@b\r\n\r\nbody"));
 }
 
