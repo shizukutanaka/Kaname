@@ -220,18 +220,57 @@ fn is_private_ip(ip: &IpAddr) -> bool {
                 && segments[2] == 0
                 && segments[3] == 0
                 && segments[4] == 0
+                && segments[5] == 0
+                && is_private_ip(&IpAddr::V4(v4_from_segments(segments[6], segments[7])))
             {
-                let v4 = std::net::Ipv4Addr::new(
-                    (segments[6] >> 8) as u8,
-                    segments[6] as u8,
-                    (segments[7] >> 8) as u8,
-                    segments[7] as u8,
-                );
-                return is_private_ip(&IpAddr::V4(v4));
+                return true;
+            }
+            // translated / 6to4 / Teredo / ISATAP に埋め込まれた IPv4 も検査する。
+            // これらはトンネル経由で IPv4 側の内部アドレスへ到達し得るため、
+            // IPv6 アドレス自体がグローバルでも素通ししない。fc00::/7 等の
+            // 台帳判定より後に置き、埋め込み IPv4 が公開な場合は従来どおり許可する
+            // (拒否方向にのみ効かせる)。
+            if transition_embeds_private_ipv4(segments) {
+                return true;
             }
             false
         }
     }
+}
+
+fn v4_from_segments(hi: u16, lo: u16) -> std::net::Ipv4Addr {
+    std::net::Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
+}
+
+fn transition_embeds_private_ipv4(segments: [u16; 8]) -> bool {
+    let embeds_private = |v4| is_private_ip(&IpAddr::V4(v4));
+
+    // IPv4-translated: ::ffff:0:0/96 (IPv4 は最終 32 bit)。
+    if segments[0..4] == [0, 0, 0, 0]
+        && segments[4] == 0xffff
+        && segments[5] == 0
+        && embeds_private(v4_from_segments(segments[6], segments[7]))
+    {
+        return true;
+    }
+
+    // 6to4: 2002:<IPv4>::/48 (IPv4 は bit 16..48)。
+    if segments[0] == 0x2002 && embeds_private(v4_from_segments(segments[1], segments[2])) {
+        return true;
+    }
+
+    // Teredo: 2001:0000::/32。client IPv4 は最終 32 bit の bit-complement。
+    if segments[0] == 0x2001 && segments[1] == 0 {
+        let encoded = (u32::from(segments[6]) << 16) | u32::from(segments[7]);
+        if embeds_private(std::net::Ipv4Addr::from(!encoded)) {
+            return true;
+        }
+    }
+
+    // ISATAP: interface identifier 0000:5efe:<IPv4>。
+    segments[4] == 0
+        && segments[5] == 0x5efe
+        && embeds_private(v4_from_segments(segments[6], segments[7]))
 }
 
 /// SSRF-safe な reqwest リダイレクトポリシーを返す。
@@ -652,6 +691,71 @@ mod tests {
         // 64:ff9b::8.8.8.8 (NAT64 → 8.8.8.8) は公開 → 許可
         let ip: IpAddr = "64:ff9b::808:808".parse().unwrap();
         assert!(!is_private_ip(&ip));
+    }
+
+    #[test]
+    fn v4_translated_private_blocked() {
+        // ::ffff:0:10.0.0.1 (IPv4-translated, RFC 6052) は
+        // IPv4-mapped と segment 配置が異なり、to_ipv4()/to_ipv4_mapped() では拾えない。
+        let ip: IpAddr = "::ffff:0:a00:1".parse().unwrap();
+        assert!(is_private_ip(&ip));
+    }
+
+    #[test]
+    fn v4_translated_public_allowed() {
+        let ip: IpAddr = "::ffff:0:808:808".parse().unwrap();
+        assert!(!is_private_ip(&ip));
+    }
+
+    #[test]
+    fn six_to_four_private_blocked() {
+        // 2002:0a00:0001:: は 6to4 の 10.0.0.1。
+        let ip: IpAddr = "2002:a00:1::".parse().unwrap();
+        assert!(is_private_ip(&ip));
+    }
+
+    #[test]
+    fn six_to_four_public_allowed() {
+        // 2002:0808:0808:: は 6to4 の 8.8.8.8。公開 IPv4 への到達性は残す。
+        let ip: IpAddr = "2002:808:808::".parse().unwrap();
+        assert!(!is_private_ip(&ip));
+    }
+
+    #[test]
+    fn teredo_private_blocked() {
+        // Teredo (2001:0000::/32) の client IPv4 は最終 32 bit の bit-complement。
+        // 0xf5fffffe = !10.0.0.1。
+        let ip: IpAddr = "2001:0::f5ff:fffe".parse().unwrap();
+        assert!(is_private_ip(&ip));
+    }
+
+    #[test]
+    fn teredo_public_allowed() {
+        // 0xf7f7f7f7 = !8.8.8.8。
+        let ip: IpAddr = "2001:0::f7f7:f7f7".parse().unwrap();
+        assert!(!is_private_ip(&ip));
+    }
+
+    #[test]
+    fn isatap_private_blocked() {
+        // ISATAP interface identifier 0000:5efe:0a00:0001 は 10.0.0.1 を埋め込む。
+        let ip: IpAddr = "2001:db8::5efe:a00:1".parse().unwrap();
+        assert!(is_private_ip(&ip));
+    }
+
+    #[test]
+    fn isatap_public_allowed() {
+        // 同じく 8.8.8.8 を埋め込む公開側は、既存の公開 IPv4 と同じく許可。
+        let ip: IpAddr = "2001:4860::5efe:808:808".parse().unwrap();
+        assert!(!is_private_ip(&ip));
+    }
+
+    #[test]
+    fn isatap_marker_inside_unique_local_stays_blocked() {
+        // fc00::/7 の台帳判定を ISATAP 判定で上書きしない。
+        // 埋め込みが公開 8.8.8.8 でも、外側が一意ローカルなら拒否のまま。
+        let ip: IpAddr = "fc00::5efe:808:808".parse().unwrap();
+        assert!(is_private_ip(&ip));
     }
 
     #[test]
