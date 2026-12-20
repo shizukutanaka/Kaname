@@ -809,23 +809,52 @@ fn detect_method_spoof(content: &str) -> Vec<CalendarRisk> {
     }]
 }
 
-fn extract_ics_urls(content: &str) -> Vec<String> {
-    let mut urls = Vec::new();
-    for line in content.lines() {
-        let trimmed = line.trim();
-        for prefix in ["URL:", "URL;", "ATTACH;"] {
-            if trimmed.to_uppercase().starts_with(prefix) {
-                let value = trimmed.split_once(':').map_or("", |x| x.1).trim();
-                if value.starts_with("http") {
-                    urls.push(value.to_string());
-                }
+fn unfold_ics_lines(content: &str) -> Vec<String> {
+    let mut logical_lines: Vec<String> = Vec::new();
+    for raw in content.lines() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.starts_with([' ', '\t']) {
+            if let Some(previous) = logical_lines.last_mut() {
+                previous.push_str(&line[1..]);
+                continue;
             }
         }
+        logical_lines.push(line.to_string());
+    }
+    logical_lines
+}
+
+fn split_ics_content_line(line: &str) -> Option<(&str, &str, &str)> {
+    let mut in_quoted_param = false;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '"' => in_quoted_param = !in_quoted_param,
+            ':' if !in_quoted_param => {
+                let header = &line[..idx];
+                let name = header.split_once(';').map_or(header, |(name, _)| name);
+                return Some((name, header, &line[idx + 1..]));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_ics_urls(content: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    for line in unfold_ics_lines(content) {
+        let trimmed = line.trim();
+        let Some((name, header, value)) = split_ics_content_line(trimmed) else {
+            continue;
+        };
+        let value = value.trim();
+        let is_url_property = name.eq_ignore_ascii_case("URL")
+            || (name.eq_ignore_ascii_case("ATTACH") && header.contains(';'));
+        if is_url_property && value.starts_with("http") {
+            urls.push(value.to_string());
+        }
         // DESCRIPTION や LOCATION 内の URL
-        if trimmed.to_uppercase().starts_with("DESCRIPTION:")
-            || trimmed.to_uppercase().starts_with("LOCATION:")
-        {
-            let value = trimmed.split_once(':').map_or("", |x| x.1);
+        if name.eq_ignore_ascii_case("DESCRIPTION") || name.eq_ignore_ascii_case("LOCATION") {
             // 簡易 URL 抽出
             if let Some(start) = value.find("http") {
                 let url_part: String = value[start..]
@@ -842,19 +871,22 @@ fn extract_ics_urls(content: &str) -> Vec<String> {
 }
 
 fn extract_organizer(content: &str) -> Option<String> {
-    for line in content.lines() {
-        if starts_with_ascii_case_insensitive(line, b"ORGANIZER") {
-            return Some(line.to_string());
+    for line in unfold_ics_lines(content) {
+        if let Some((name, _, _)) = split_ics_content_line(&line) {
+            if name.eq_ignore_ascii_case("ORGANIZER") {
+                return Some(line);
+            }
         }
     }
     None
 }
 
 fn extract_field(content: &str, field_name: &str) -> Option<String> {
-    let prefix = format!("{}:", field_name.to_ascii_uppercase());
-    for line in content.lines() {
-        if starts_with_ascii_case_insensitive(line, prefix.as_bytes()) {
-            return Some(line[prefix.len()..].trim().to_string());
+    for line in unfold_ics_lines(content) {
+        if let Some((name, _, value)) = split_ics_content_line(&line) {
+            if name.eq_ignore_ascii_case(field_name) {
+                return Some(value.trim().to_string());
+            }
         }
     }
     None
@@ -906,6 +938,94 @@ END:VCALENDAR"#;
 
     fn guard() -> CalendarGuard {
         CalendarGuard
+    }
+
+    #[test]
+    fn folded_description_continuation_preserves_urgency_keyword() {
+        let g = guard();
+        let ics = concat!(
+            "BEGIN:VCALENDAR\r\n",
+            "BEGIN:VEVENT\r\n",
+            "DESCRIPTION:Please review your account status.\r\n",
+            " account suspended for unusual activity\r\n",
+            "END:VEVENT\r\n",
+            "END:VCALENDAR"
+        );
+        let scan = g.analyze(ics);
+        assert!(
+            scan.risks
+                .iter()
+                .any(|r| matches!(r, CalendarRisk::UrgencyManipulation { .. })),
+            "folded DESCRIPTION 継続行の緊急キーワードが検出されるべき: {:?}",
+            scan.risks
+        );
+    }
+
+    #[test]
+    fn parameterized_description_preserves_urgency_keyword() {
+        let g = guard();
+        let ics = concat!(
+            "BEGIN:VCALENDAR\n",
+            "BEGIN:VEVENT\n",
+            "DESCRIPTION;ALTREP=\"cid:part;1.0001\":account suspended at 10:00\n",
+            "END:VEVENT\n",
+            "END:VCALENDAR"
+        );
+        let scan = g.analyze(ics);
+        assert!(
+            scan.risks
+                .iter()
+                .any(|r| matches!(r, CalendarRisk::UrgencyManipulation { .. })),
+            "パラメータ付き DESCRIPTION の緊急キーワードが検出されるべき: {:?}",
+            scan.risks
+        );
+        assert_eq!(
+            extract_field(ics, "DESCRIPTION").as_deref(),
+            Some("account suspended at 10:00"),
+            "クォート内パラメータの `:`/`;` ではなくプロパティ区切りの `:` で値を切る"
+        );
+    }
+
+    #[test]
+    fn lf_folded_description_with_tab_continuation_is_unfolded() {
+        let g = guard();
+        let ics = concat!(
+            "BEGIN:VCALENDAR\n",
+            "BEGIN:VEVENT\n",
+            "DESCRIPTION:Please review your account status.\n",
+            "\taccount suspended for unusual activity\n",
+            "END:VEVENT\n",
+            "END:VCALENDAR"
+        );
+        let scan = g.analyze(ics);
+        assert!(
+            scan.risks
+                .iter()
+                .any(|r| matches!(r, CalendarRisk::UrgencyManipulation { .. })),
+            "LF + HTAB folding の DESCRIPTION 継続行も検出されるべき: {:?}",
+            scan.risks
+        );
+    }
+
+    #[test]
+    fn folded_description_url_is_reassembled_for_detection() {
+        let g = guard();
+        let ics = concat!(
+            "BEGIN:VCALENDAR\r\n",
+            "BEGIN:VEVENT\r\n",
+            "DESCRIPTION;ALTREP=\"cid:part;1\":Join http://amaz0\r\n",
+            " n.tk/verify now\r\n",
+            "END:VEVENT\r\n",
+            "END:VCALENDAR"
+        );
+        let scan = g.analyze(ics);
+        assert!(
+            scan.risks
+                .iter()
+                .any(|r| matches!(r, CalendarRisk::SuspiciousUrl { .. })),
+            "folded DESCRIPTION 内で分断された URL が検出されるべき: {:?}",
+            scan.risks
+        );
     }
 
     #[test]
