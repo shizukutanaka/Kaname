@@ -485,13 +485,13 @@ pub fn build_kaname_contact_card(
     let card = ContactCard {
         format: CONTACT_CARD_FORMAT.to_string(),
         version: CONTACT_CARD_VERSION,
-        name: name.and_then(|n| {
-            if clean_text(n, 128) {
-                Some(n.to_string())
-            } else {
-                None
+        name: match name {
+            Some(n) if clean_text(n, 128) => Some(n.to_string()),
+            Some(_) => {
+                return Err(invalid("name", "表示名が空・過長・制御文字を含みます"));
             }
-        }),
+            None => None,
+        },
         breeze: None,
         kaname: Some(KanameIdentitySection {
             email: email.to_string(),
@@ -550,6 +550,20 @@ mod tests {
         let json = serialize_contact_card(&card).unwrap();
         let parsed = parse_contact_card(&json).unwrap();
         assert_eq!(parsed, card);
+    }
+
+    #[test]
+    fn 構築時に不正な表示名を黙って欠落させず拒否する() {
+        let long_name = "A".repeat(129);
+        let err = build_kaname_contact_card(
+            "alice@example.com",
+            &pub32(),
+            Some(&long_name),
+            Some("2026-12-02T00:00:00Z"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid-field");
+        assert_eq!(err.field.as_deref(), Some("name"));
     }
 
     #[test]

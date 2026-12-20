@@ -405,13 +405,19 @@ impl Store {
             .map_err(|e| StoreError::Db(e.to_string()))?;
 
         let result = (|| -> Result<(), StoreError> {
-            let prev_hash: String = conn
-                .query_row(
-                    "SELECT COALESCE(hash, '') FROM audit_log ORDER BY seq DESC LIMIT 1;",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap_or_default();
+            let prev_hash: String = match conn.query_row(
+                "SELECT hash FROM audit_log ORDER BY seq DESC LIMIT 1;",
+                [],
+                |row| row.get(0),
+            ) {
+                Ok(hash) => hash,
+                Err(rusqlite::Error::QueryReturnedNoRows) => String::new(),
+                Err(e) => {
+                    return Err(StoreError::Db(format!(
+                        "監査チェーン先行ハッシュの読み出しに失敗: {e}"
+                    )));
+                }
+            };
 
             // ハッシュ計算: SHA-256(prev_hash NUL account_id NUL event_type NUL payload_json)
             // account_id も素材に含める — 含めないと DB 書き込み権限を持つ
@@ -1626,6 +1632,54 @@ mod tests {
 
         let ok = store.verify_audit_chain().await.unwrap();
         assert!(ok);
+    }
+
+    #[tokio::test]
+    async fn audit_prev_hash読み出し失敗ではチェーンを再開しない() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("test.db"), &"A".repeat(64))
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+
+        // DB 破損/不整合を模す: 先行行の hash 列が NULL。
+        // NULL/読み出し失敗を空チェーンとみなす実装だと、改ざん・破損後に
+        // 検証不能な新チェーンが無言で始まってしまう。
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "DROP TABLE audit_log;
+                 CREATE TABLE audit_log(
+                   seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                   account_id TEXT,
+                   event_type TEXT,
+                   payload_json TEXT,
+                   prev_hash TEXT NOT NULL DEFAULT '',
+                   hash TEXT,
+                   created_at TEXT
+                 );
+                 INSERT INTO audit_log(account_id,event_type,payload_json,prev_hash,hash,created_at)
+                   VALUES(NULL,'SEED','{}','',NULL,'2026-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        }
+
+        let result = store
+            .audit(None, "EV", &serde_json::json!({"probe": true}))
+            .await;
+        assert!(
+            result.is_err(),
+            "prev_hash の読み出し失敗は監査書き込みを失敗させるべき: {result:?}"
+        );
+        let count: i64 = {
+            let conn = store.conn.lock().unwrap();
+            conn.query_row("SELECT COUNT(*) FROM audit_log", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(
+            count, 1,
+            "読み出せない先行ハッシュの後ろに新行を継ぎ足さない"
+        );
     }
 
     #[tokio::test]

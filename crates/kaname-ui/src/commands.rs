@@ -228,6 +228,21 @@ pub struct ImportedEmail {
     pub mls_plaintexts: Vec<String>,
 }
 
+/// ファイルは metadata の事前判定だけに頼らず cap+1 バイトまで実際に読んで
+/// 上限を判定する。`/dev/zero` のように metadata 長が 0 の特殊ファイルや、
+/// 判定後に成長したファイルを無制限 `fs::read` へ流さないため。
+fn read_file_within_limit(path: &str, limit: u64) -> Result<Vec<u8>, String> {
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("ファイルを読めません ({path}): {e}"))?;
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(&mut io::Read::take(file, limit + 1), &mut bytes)
+        .map_err(|e| format!("ファイルを読めません ({path}): {e}"))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("ファイルが大きすぎます (50MB 超): {path}"));
+    }
+    Ok(bytes)
+}
+
 /// ローカルの `.eml` / `.mbox` ファイルを読み込み、**実際のメール**を
 /// パイプライン全体に通す。
 ///
@@ -248,15 +263,7 @@ pub struct ImportedEmail {
 pub async fn mail_import_eml(path: String) -> Result<ImportedEmail, String> {
     info!(path=%redact_path(&path), "mail_import_eml");
 
-    if let Ok(meta) = std::fs::metadata(&path) {
-        if meta.len() > MAX_EML_BYTES {
-            return Err(format!(
-                "ファイルが大きすぎます ({}MB > 50MB): {path}",
-                meta.len() / (1024 * 1024)
-            ));
-        }
-    }
-    let bytes = std::fs::read(&path).map_err(|e| format!("ファイルを読めません ({path}): {e}"))?;
+    let bytes = read_file_within_limit(&path, MAX_EML_BYTES)?;
     let imported = analyze_raw_email(&bytes).await?;
     audit_event(
         None,
@@ -12361,18 +12368,12 @@ pub async fn mail_scan_folder(path: String) -> Result<FolderScanResult, String> 
             .unwrap_or("?")
             .to_string();
 
-        let bytes = match std::fs::metadata(&p) {
-            Ok(m) if m.len() > MAX_EML_BYTES => {
-                failed.push((file_name, "ファイルが大きすぎます (50MB 超)".to_string()));
+        let bytes = match read_file_within_limit(&p.to_string_lossy(), MAX_EML_BYTES) {
+            Ok(b) => b,
+            Err(e) => {
+                failed.push((file_name, e));
                 continue;
             }
-            _ => match std::fs::read(&p) {
-                Ok(b) => b,
-                Err(e) => {
-                    failed.push((file_name, format!("読み込み失敗: {e}")));
-                    continue;
-                }
-            },
         };
         let mut env = match kaname_render::parse(&bytes) {
             Ok(e) => e,
@@ -13208,6 +13209,30 @@ mod tests {
             Err(e) => panic!("EmailRow は JSON 化できるべき: {e}"),
         };
         assert_eq!(json["save_failed"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn read_file_within_limit_は上限超過の通常ファイルを拒否する() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("too-large.eml");
+        std::fs::write(&path, b"12345678901234567").unwrap();
+        let err = read_file_within_limit(path.to_str().unwrap(), 16).unwrap_err();
+        assert!(
+            err.contains("大きすぎます"),
+            "cap+1 読み取りで切り捨てを検出する: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_file_within_limit_はmetadata長ゼロの特殊ファイルを無制限に読まない() {
+        // /dev/zero は metadata.len()==0 なので、修正前の metadata 事前判定を
+        // 素通りして無制限 fs::read に入った (実 probe では OutOfMemory)。
+        let err = read_file_within_limit("/dev/zero", 16).unwrap_err();
+        assert!(
+            err.contains("大きすぎます"),
+            "特殊ファイルも cap+1 で拒否する: {err}"
+        );
     }
 
     #[test]
@@ -14303,6 +14328,22 @@ mod tests {
         let _ = evaluate_sender_style(known, "別の本文です。", Some(11), false).await;
         assert_eq!(style_profiles().lock().await.len(), 1_000);
         assert!(style_profiles().lock().await.contains_key(known));
+        Ok(())
+    }
+
+    /// 過長な送信者文字列はアドレスとして扱えず、ユニークキー上限とは
+    /// 別に 1 件あたりのメモリ/DB 使用量を攻撃者が膨らませるため学習しない。
+    #[tokio::test]
+    async fn 文体プロファイルは過長な送信者を学習しない() -> Result<(), String> {
+        let _serial = test_serial().await;
+        reset_globals().await;
+        let sender = format!("{}@example.test", "a".repeat(400));
+        let warnings = evaluate_sender_style(&sender, "本文です。", Some(10), false).await;
+        assert!(warnings.is_empty());
+        assert!(
+            !style_profiles().lock().await.contains_key(&sender),
+            "過長な送信者キーでプロファイルを作ってはいけない"
+        );
         Ok(())
     }
 
@@ -17259,7 +17300,10 @@ async fn evaluate_sender_style(
     contains_financial_request: bool,
 ) -> Vec<String> {
     // 送信者不明のメールに文体プロファイルを帰属させられない。
-    if sender.is_empty() {
+    // メールアドレスの RFC 5321 上限 (320 bytes) や NUL を超える値は
+    // 正常な送信者として扱えず、攻撃者制御の長大キーで HashMap/settings を
+    // 膨らませるだけなので学習対象にしない。
+    if sender.is_empty() || sender.len() > 320 || sender.contains('\0') {
         return Vec::new();
     }
     let Some(hour) = send_hour else {
