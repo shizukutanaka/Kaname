@@ -128648,6 +128648,41 @@ mod tests {
     }
 
     #[test]
+    fn scan_attachment_vcard_folded_external_ref_is_unfolded() {
+        let vcf =
+            b"BEGIN:VCARD\r\nVERSION:4.0\r\nURL:\r\n http://evil.example/phish\r\nEND:VCARD\r\n";
+        let scan = scan_attachment_bytes("contact.vcf", "text/vcard", vcf);
+        assert!(
+            scan.risks
+                .iter()
+                .any(|r| r.contains("http://evil.example/phish")),
+            "fold された URL プロパティは完全な URI で警告されるべき: {:?}",
+            scan.risks
+        );
+
+        let vcf =
+            b"BEGIN:VCARD\r\nPHOTO;VALUE=URI:https://evil.example/tra\r\n ck.jpg\r\nEND:VCARD\r\n";
+        let scan = scan_attachment_bytes("contact.vcf", "text/vcard", vcf);
+        assert!(
+            scan.risks
+                .iter()
+                .any(|r| r.contains("https://evil.example/track.jpg")),
+            "fold 境界を跨ぐ URI は再結合して報告されるべき: {:?}",
+            scan.risks
+        );
+
+        let vcf = b"BEGIN:VCARD\r\nUR\r\n L:http://evil.example/phish\r\nEND:VCARD\r\n";
+        let scan = scan_attachment_bytes("contact.vcf", "text/vcard", vcf);
+        assert!(
+            scan.risks
+                .iter()
+                .any(|r| r.contains("http://evil.example/phish")),
+            "プロパティ名が fold された URI も警告されるべき: {:?}",
+            scan.risks
+        );
+    }
+
+    #[test]
     fn scan_attachment_encrypted_zip_flagged() {
         // 暗号化フラグ付き ZIP — is_encrypted=true + 検査不能の通知 (D1251)
         let zip = make_zip_entry(b"evil.exe", 0x0001, b"\x01\x02\x03");
@@ -132873,6 +132908,21 @@ pub fn is_mls_message(raw: &[u8]) -> bool {
     })
 }
 
+fn unfold_vcard_lines(text: &str) -> Vec<String> {
+    let mut logical_lines: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.starts_with([' ', '\t']) {
+            if let Some(previous) = logical_lines.last_mut() {
+                previous.push_str(&line[1..]);
+                continue;
+            }
+        }
+        logical_lines.push(line.to_string());
+    }
+    logical_lines
+}
+
 /// vCard の外部参照プロパティを検査する (D1268)。
 ///
 /// RFC 6350 の URI 値を取るプロパティ — `PHOTO`/`LOGO`/`SOUND`/`SOURCE`/
@@ -132891,7 +132941,7 @@ fn detect_vcard_external_refs(text: &str) -> Vec<String> {
         "ORG-DIRECTORY",
     ];
     let mut out = Vec::new();
-    for raw in text.lines() {
+    for raw in unfold_vcard_lines(text) {
         if raw.starts_with([' ', '\t']) {
             continue; // 継続行
         }
