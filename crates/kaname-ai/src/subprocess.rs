@@ -33,7 +33,7 @@
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
@@ -115,15 +115,15 @@ fn read_response_line<R: BufRead>(reader: &mut R) -> Result<String, SubprocessEr
 /// Drop 時にプロセスを終了させる。
 pub struct LlmSubprocess {
     child: Option<Child>,
-    stdin: Arc<Mutex<ChildStdin>>,
-    stdout: Arc<Mutex<BufReader<ChildStdout>>>,
+    stdin: Arc<Mutex<Box<dyn Write + Send>>>,
+    stdout: Arc<Mutex<Box<dyn BufRead + Send>>>,
     timeout: Duration,
     /// このプロセスのセキュリティモード。
     pub mode: SubprocessMode,
     /// モックモード (モデル未配置/テスト用) なら true。
     /// EOF (空行) をモック応答として扱うか判定に使う — 実プロセスの
     /// EOF は異常終了を意味するためエラーにすべきで、モックの
-    /// `true` コマンド (即 EOF) と区別するために必要。
+    /// in-memory stream (即 EOF) と区別するために必要。
     is_mock: bool,
 }
 
@@ -192,8 +192,8 @@ impl LlmSubprocess {
 
         Ok(Self {
             child: Some(child),
-            stdin: Arc::new(Mutex::new(stdin)),
-            stdout: Arc::new(Mutex::new(BufReader::new(stdout))),
+            stdin: Arc::new(Mutex::new(Box::new(stdin))),
+            stdout: Arc::new(Mutex::new(Box::new(BufReader::new(stdout)))),
             timeout,
             mode,
             is_mock: false,
@@ -202,31 +202,13 @@ impl LlmSubprocess {
 
     /// モックサブプロセス (モデルなし / テスト用)。
     pub fn spawn_mock(mode: SubprocessMode, timeout: Duration) -> Result<Self, SubprocessError> {
-        // モックプロセス: 自身に対して echo するだけ
-        // 本番ではダミーバイナリを使用するが、テスト環境では親プロセスがモックする
+        // モックは外部プロセスを持たず、in-memory stream が即 EOF を返す。
         tracing::debug!(mode = ?mode, "モック LLM サブプロセス起動");
 
-        // devnull を使った最小限の child (すぐに終了する)
-        let mut cmd = Command::new("true");
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|e| SubprocessError::SpawnFailed(e.to_string()))?;
-
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| SubprocessError::SpawnFailed("stdin 取得失敗".into()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| SubprocessError::SpawnFailed("stdout 取得失敗".into()))?;
-
         Ok(Self {
-            child: Some(child),
-            stdin: Arc::new(Mutex::new(stdin)),
-            stdout: Arc::new(Mutex::new(BufReader::new(stdout))),
+            child: None,
+            stdin: Arc::new(Mutex::new(Box::new(std::io::sink()))),
+            stdout: Arc::new(Mutex::new(Box::new(BufReader::new(std::io::empty())))),
             timeout,
             mode,
             is_mock: true,
@@ -609,8 +591,8 @@ mod tests {
         let stdout = child.stdout.take()?;
         Some(LlmSubprocess {
             child: Some(child),
-            stdin: Arc::new(Mutex::new(stdin)),
-            stdout: Arc::new(Mutex::new(BufReader::new(stdout))),
+            stdin: Arc::new(Mutex::new(Box::new(stdin))),
+            stdout: Arc::new(Mutex::new(Box::new(BufReader::new(stdout)))),
             timeout,
             mode: SubprocessMode::Quarantined,
             is_mock: false,
