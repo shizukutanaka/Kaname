@@ -847,12 +847,12 @@ fn extract_ics_urls(content: &str) -> Vec<String> {
     let mut urls = Vec::new();
     for line in unfold_ics_lines(content) {
         let trimmed = line.trim();
-        let Some((name, header, value)) = split_ics_content_line(trimmed) else {
+        let Some((name, _, value)) = split_ics_content_line(trimmed) else {
             continue;
         };
         let value = value.trim();
-        let is_url_property = name.eq_ignore_ascii_case("URL")
-            || (name.eq_ignore_ascii_case("ATTACH") && header.contains(';'));
+        let is_url_property =
+            name.eq_ignore_ascii_case("URL") || name.eq_ignore_ascii_case("ATTACH");
         if is_url_property && value.starts_with("http") {
             urls.push(value.to_string());
         }
@@ -1990,6 +1990,74 @@ END:VCALENDAR"#;
             "外部 URI ATTACH が検出されない: {:?}",
             scan.risks
         );
+    }
+
+    #[test]
+    fn unparameterized_attach_url_is_evaluated() {
+        let g = guard();
+        let ics = "BEGIN:VCALENDAR\n\
+                   BEGIN:VEVENT\n\
+                   SUMMARY:Review document\n\
+                   ATTACH:https://evil.tk/login\n\
+                   END:VEVENT\n\
+                   END:VCALENDAR";
+        let scan = g.analyze(ics);
+        assert!(
+            scan.risks.iter().any(
+                |r| matches!(r, CalendarRisk::SuspiciousUrl { url, .. } if url == "https://evil.tk/login")
+            ),
+            "パラメータなし ATTACH の URL も evaluate_url で検査されるべき: {:?}",
+            scan.risks
+        );
+        assert_eq!(scan.risk_level, CalendarRiskLevel::Danger);
+    }
+
+    #[test]
+    fn unparameterized_benign_attach_url_is_not_suspicious() {
+        let g = guard();
+        let ics = "BEGIN:VCALENDAR\n\
+                   BEGIN:VEVENT\n\
+                   SUMMARY:Review document\n\
+                   ATTACH:https://example.com/doc.pdf\n\
+                   END:VEVENT\n\
+                   END:VCALENDAR";
+        let scan = g.analyze(ics);
+        assert!(
+            scan.risks
+                .iter()
+                .any(|r| matches!(r, CalendarRisk::ExternalAttachUri { .. })),
+            "外部 URI ATTACH 自体の兆候は従来どおり残るべき: {:?}",
+            scan.risks
+        );
+        assert!(
+            !scan
+                .risks
+                .iter()
+                .any(|r| matches!(r, CalendarRisk::SuspiciousUrl { .. })),
+            "良性 URL は SuspiciousUrl にしない: {:?}",
+            scan.risks
+        );
+        assert_eq!(scan.risk_level, CalendarRiskLevel::Caution);
+    }
+
+    #[test]
+    fn unparameterized_attach_google_relay_is_evaluated() {
+        let g = guard();
+        let ics = "BEGIN:VCALENDAR\n\
+                   BEGIN:VEVENT\n\
+                   SUMMARY:Review document\n\
+                   ATTACH:https://forms.gle/shortcode?dest=http://evil.io/login\n\
+                   END:VEVENT\n\
+                   END:VCALENDAR";
+        let scan = g.analyze(ics);
+        assert!(
+            scan.risks
+                .iter()
+                .any(|r| matches!(r, CalendarRisk::SuspiciousUrl { .. })),
+            "パラメータなし ATTACH の Google Forms 中継 URL も検出されるべき: {:?}",
+            scan.risks
+        );
+        assert_eq!(scan.risk_level, CalendarRiskLevel::Danger);
     }
 
     #[test]
