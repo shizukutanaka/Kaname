@@ -128607,6 +128607,40 @@ mod tests {
     }
 
     #[test]
+    fn scan_attachment_ics_folded_lines_reach_calendar_guard() {
+        let ics = concat!(
+            "BEGIN:VCALENDAR\r\n",
+            "BEGIN:VEVENT\r\n",
+            "ATTACH;ENCODING=BASE64;\r\n",
+            " VALUE=BINARY:TVqQAAMAAAAEAAAA//8AALgAAAAAAAAA\r\n",
+            "ATTACH;FMTTYPE=image/png;VALUE=URI:https://evil.example/q\r\n",
+            " r.png\r\n",
+            "ATTEN\r\n",
+            " DEE;CN=\"\\\\attacker.com\\share\":mailto:victim@example.com\r\n",
+            "END:VEVENT\r\n",
+            "END:VCALENDAR\r\n"
+        );
+        let scan = scan_attachment_bytes("invite.ics", "text/calendar", ics.as_bytes());
+        assert!(
+            scan.risks
+                .iter()
+                .any(|r| r.contains("EmbeddedBinaryAttachment")),
+            "fold された base64 ATTACH が添付検査経路で警告されるべき: {:?}",
+            scan.risks
+        );
+        assert!(
+            scan.risks.iter().any(|r| r.contains("ExternalAttachUri")),
+            "fold された URI ATTACH が添付検査経路で警告されるべき: {:?}",
+            scan.risks
+        );
+        assert!(
+            scan.risks.iter().any(|r| r.contains("UncPathInAttendeeCn")),
+            "fold された CN UNC が添付検査経路で警告されるべき: {:?}",
+            scan.risks
+        );
+    }
+
+    #[test]
     fn scan_attachment_vcard_external_refs_flagged() {
         // D1268 — PHOTO;VALUE=URI でリモート参照する vCard
         let vcf = b"BEGIN:VCARD\r\nVERSION:4.0\r\nFN:John\r\nPHOTO;MEDIATYPE=image/jpeg;VALUE=URI:https://evil.example/track.jpg\r\nEND:VCARD\r\n";
